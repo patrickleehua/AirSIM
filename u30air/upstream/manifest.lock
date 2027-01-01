@@ -1,0 +1,16 @@
+# U30 Air gateway: imported upstream material. One [section] per import.
+[gateway]
+path = u30air/gateway
+source = https://github.com/StarryGuli/airsim-mu300-community
+origin = https://github.com/kai-wu-cortex/airsim-mu300 (HTTP 404 on 2027-01-01)
+commit = 8481a320f2d0831f1e3e6060618e7a804fed5773
+tree = 9bf0d9d90c81c862e18ff52b6e5bf31a60c7846b
+version = 0.1.0-r31 plus develop
+retrieved = 2027-01-01
+license = PolyForm-Noncommercial-1.0.0 (see u30air/gateway/LICENSE, NOTICE, THIRD_PARTY_NOTICES.md)
+imported_files = 287 of 289, unmodified
+
+# Prebuilt binaries left out of Git; path is relative to u30air/gateway.
+[excluded]
+a62519e2365790c8cd9974f5f212735f19fc533d7b93343528b3eaf62f463278  contrib/airsim-mu300-6.18/dsp-image.xor.gz
+1b041a4eb3b641932fea25091003c8d69a1f85a7e0faa7f0c60d3e82af8acb9b  third_party/audio-6.18.67.tar.gz
