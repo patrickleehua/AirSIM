@@ -13,7 +13,7 @@ index 928dc2e..fbda46e 100644
  		p.recordFailure()
  		p.debug("error", command, err.Error())
 diff --git a/module/module-agent/calls.go b/module/module-agent/calls.go
-index 2a9bfce..b1cc34e 100644
+index 2a9bfce..189f104 100644
 --- a/module/module-agent/calls.go
 +++ b/module/module-agent/calls.go
 @@ -210,11 +210,18 @@ func (a *agent) handleURC(line string) {
@@ -129,7 +129,7 @@ index 2a9bfce..b1cc34e 100644
 +		}
 +		result, err := a.mu300DialFor(owner, body.Number, body.OperationID, body.SIMAccount)
 +		if err != nil {
-+			writeError(response, http.StatusConflict, err.Error())
++			writeError(response, mu300DialErrorStatus(err), err.Error())
 +			return
 +		}
 +		writeJSON(response, http.StatusOK, result)
@@ -1316,7 +1316,7 @@ index 0000000..e29ea58
 +	}
 +}
 diff --git a/module/module-agent/main.go b/module/module-agent/main.go
-index 338c9a6..be77f43 100644
+index 338c9a6..fb364ce 100644
 --- a/module/module-agent/main.go
 +++ b/module/module-agent/main.go
 @@ -29,57 +29,81 @@ const (
@@ -1502,7 +1502,20 @@ index 338c9a6..be77f43 100644
  	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
  		logger.Fatalf("HTTP 服务退出: %v", err)
  	}
-@@ -299,11 +337,17 @@ func (a *agent) routes(logger *log.Logger) http.Handler {
+@@ -282,7 +320,11 @@ func runStartupProbe(logger *log.Logger) (bool, error) {
+ }
+ 
+ func (a *agent) routes(logger *log.Logger) http.Handler {
+-	admission := newRequestAdmission(defaultNormalRequests, defaultControlRequests, defaultLongPolls)
++	longPolls := defaultLongPolls
++	if a.profile.Name == "mu300-openwrt" {
++		longPolls = mu300LongPolls
++	}
++	admission := newRequestAdmission(defaultNormalRequests, defaultControlRequests, longPolls)
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("/api/health", a.health)
+ 	mux.HandleFunc("/api/debug", a.debugStatus)
+@@ -299,11 +341,17 @@ func (a *agent) routes(logger *log.Logger) http.Handler {
  	mux.HandleFunc("/api/events", a.agentEvents)
  	mux.HandleFunc("/api/push/register", a.pushRegister)
  	mux.HandleFunc("/api/push/status", a.pushStatus)
@@ -1520,7 +1533,7 @@ index 338c9a6..be77f43 100644
  	mux.HandleFunc("/api/calls/answer", a.answer)
  	mux.HandleFunc("/api/calls/reject", a.reject)
  	mux.HandleFunc("/api/calls/hangup", a.hangup)
-@@ -398,7 +442,7 @@ func (a *agent) routes(logger *log.Logger) http.Handler {
+@@ -398,7 +446,7 @@ func (a *agent) routes(logger *log.Logger) http.Handler {
  			responseBody = "[debug snapshot body omitted from recursive capture]"
  		}
  		requestBody := requestCapture.text()
@@ -1529,7 +1542,7 @@ index 338c9a6..be77f43 100644
  			requestBody = "[Android control body omitted]"
  			responseBody = "[SMS/control response body omitted]"
  		}
-@@ -571,6 +615,9 @@ func (a *agent) atKeepaliveLoop() {
+@@ -571,6 +619,9 @@ func (a *agent) atKeepaliveLoop() {
  }
  
  func (a *agent) smsPollLoop() {
@@ -1539,7 +1552,7 @@ index 338c9a6..be77f43 100644
  	if a.profile.AndroidTelecom {
  		return
  	}
-@@ -605,6 +652,7 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
+@@ -605,6 +656,7 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
  	cellularState := a.modem.CellularState
  	cellularRecovery := a.modem.RecoveryState
  	registrationText := a.modem.RegistrationText
@@ -1547,7 +1560,7 @@ index 338c9a6..be77f43 100644
  	a.mu.RUnlock()
  	atHealth := a.at.healthSnapshot()
  	hardwareAvailable := a.profile.RequiresModem
-@@ -619,7 +667,7 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
+@@ -619,7 +671,7 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
  	if !atHealth.LastSuccess.IsZero() {
  		lastSuccess = atHealth.LastSuccess.UTC().Format(time.RFC3339Nano)
  	}
@@ -1556,7 +1569,7 @@ index 338c9a6..be77f43 100644
  		"product":                 "airsim",
  		"ok":                      agentHealthy,
  		"version":                 agentVersion,
-@@ -627,18 +675,26 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
+@@ -627,18 +679,26 @@ func (a *agent) health(response http.ResponseWriter, request *http.Request) {
  		"runtime_profile":         a.profile.Name,
  		"voice_backend":           a.voiceBackendName(),
  		"hardware_available":      hardwareAvailable,
@@ -1668,10 +1681,10 @@ index b2ff8b6..d404e33 100644
  	for _, line := range strings.Split(response, "\n") {
 diff --git a/module/module-agent/mu300.go b/module/module-agent/mu300.go
 new file mode 100644
-index 0000000..eda81d1
+index 0000000..ddc880d
 --- /dev/null
 +++ b/module/module-agent/mu300.go
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,450 @@
 +package main
 +
 +import (
@@ -1679,11 +1692,16 @@ index 0000000..eda81d1
 +	"errors"
 +	"fmt"
 +	"log"
++	"net/http"
 +	"os/exec"
 +	"strconv"
 +	"strings"
 +	"time"
 +)
++
++// Each iPhone holds two event polls. After a silent Wi-Fi drop its old pair can
++// linger for up to 25 s beside the new one, and several phones may be paired.
++const mu300LongPolls = 8
 +
 +// mu300-atd remains the sole owner of the vendor tty. Never open it from Agent.
 +func (p *atPort) mu300Command(command string, timeout time.Duration) (string, error) {
@@ -1813,6 +1831,20 @@ index 0000000..eda81d1
 +	return a.mu300DialFor("local", raw, operation, simAccount)
 +}
 +
++// The dial may have reached the network, so "nothing was called" cannot be said.
++// Callers report it as a gateway failure and the client reads the signed receipt.
++type mu300UnconfirmedDial struct{ error }
++
++func (e mu300UnconfirmedDial) Unwrap() error { return e.error }
++
++func mu300DialErrorStatus(err error) int {
++	var unconfirmed mu300UnconfirmedDial
++	if errors.As(err, &unconfirmed) {
++		return http.StatusBadGateway
++	}
++	return http.StatusConflict
++}
++
 +func (a *agent) mu300DialFor(owner, raw, operation, simAccount string) (result map[string]any, err error) {
 +	number := normalizeDialNumber(raw)
 +	if number == "" || len(number) > 82 {
@@ -1836,7 +1868,11 @@ index 0000000..eda81d1
 +			return nil, e
 +		}
 +		if exists {
-+			return previous.receipt(operation)
++			result, err = previous.receipt(operation)
++			if err != nil && previous.Status == "unknown" {
++				err = mu300UnconfirmedDial{err}
++			}
++			return result, err
 +		}
 +		defer func() {
 +			var id string
@@ -1845,6 +1881,9 @@ index 0000000..eda81d1
 +			}
 +			if e := a.mu300Operations.finish(owner, operation, id, submitted); e != nil {
 +				result, err = nil, e
++			}
++			if err != nil && submitted {
++				err = mu300UnconfirmedDial{err}
 +			}
 +		}()
 +	}
@@ -6977,10 +7016,10 @@ index 0000000..aac81ee
 +}
 diff --git a/module/module-agent/mu300_sim_roster.go b/module/module-agent/mu300_sim_roster.go
 new file mode 100644
-index 0000000..2355449
+index 0000000..af00aaf
 --- /dev/null
 +++ b/module/module-agent/mu300_sim_roster.go
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,153 @@
 +package main
 +
 +import (
@@ -6992,6 +7031,10 @@ index 0000000..2355449
 +)
 +
 +const mu300SIMAccount = "0" // Existing native single-SIM handle, also used by SMS.
++
++// The client ties a received SMS to a line by this label, so it must equal the
++// sim_slot of the messages. It names the only line, not a proven tray position.
++const mu300SIMLabel = "SIM 1"
 +const mu300SIMRosterTTL = 300 * time.Second
 +
 +type mu300SIMSignal struct {
@@ -7072,7 +7115,7 @@ index 0000000..2355449
 +	if observed.IsZero() || age < 0 || age >= mu300SIMRosterTTL || !a.modem.SIMInserted {
 +		return &slots
 +	}
-+	slot := mu300SIMSlot{ID: mu300SIMAccount, Label: "MU300 当前 SIM", Default: true, DefaultVoice: true, DefaultSMS: true}
++	slot := mu300SIMSlot{ID: mu300SIMAccount, Label: mu300SIMLabel, Default: true, DefaultVoice: true, DefaultSMS: true}
 +	if a.modem.PhoneNumberStatus == "available" {
 +		slot.Number = a.modem.PhoneNumber
 +	}
@@ -7118,13 +7161,15 @@ index 0000000..2355449
 +
 +// Caller holds the existing call-control lock. No SIM switch and no fallback
 +// to another account; a displayed roster is never authorization to skip checks.
++// The iOS app shows Chinese text as it is, but reports unknown English text as
++// an unconfirmed SMS, although nothing was sent.
 +func (a *agent) mu300RequireCurrentSIM() error {
 +	if !mu300SIMStable("/") {
-+		return errors.New("selected SIM is switching or unavailable")
++		return errors.New("SIM 正在切换或状态未知，未执行操作")
 +	}
 +	response, err := a.mu300AT("AT+CPIN?", 3*time.Second)
 +	if err != nil || !mu300SIMReady(response) || !mu300SIMStable("/") {
-+		return errors.New("selected SIM is absent, locked or unavailable")
++		return errors.New("SIM 未插入、已锁定或无法读取，未执行操作")
 +	}
 +	return nil
 +}
@@ -7460,10 +7505,10 @@ index 0000000..0cdcb7a
 +}
 diff --git a/module/module-agent/mu300_sms.go b/module/module-agent/mu300_sms.go
 new file mode 100644
-index 0000000..1c6a272
+index 0000000..1c2b0e7
 --- /dev/null
 +++ b/module/module-agent/mu300_sms.go
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,471 @@
 +package main
 +
 +import (
@@ -7497,6 +7542,8 @@ index 0000000..1c6a272
 +	lastSuccess, compatCaptured int64
 +	seen                        map[string]bool
 +	initialized                 bool
++	lines                       map[string]string // delivery ID to own number; see mu300_sms_lines.go
++	linesUnsaved                bool
 +	runSend                     func(context.Context, string) (string, error)
 +}
 +
@@ -7565,7 +7612,7 @@ index 0000000..1c6a272
 +	// epoch instead of interpreting the sender's wall clock as UTC.
 +	identity, _ := json.Marshal([]string{name, h["from"], h["scts"], h["received"], content})
 +	digest := sha256.Sum256(identity)
-+	message := smsMessage{SIMSlot: "SIM 1", Sender: h["from"], Content: content, Timestamp: time.Unix(stamp, 0).UTC(), DeliveryID: "mu300-" + hex.EncodeToString(digest[:])}
++	message := smsMessage{SIMSlot: mu300SIMLabel, Sender: h["from"], Content: content, Timestamp: time.Unix(stamp, 0).UTC(), DeliveryID: "mu300-" + hex.EncodeToString(digest[:])}
 +	if code := verificationCodePattern.FindStringSubmatch(content); len(code) > 1 {
 +		message.Code = code[1]
 +	}
@@ -7712,6 +7759,7 @@ index 0000000..1c6a272
 +		return
 +	}
 +	b.lastSuccess = time.Now().Unix()
++	b.loadLines()
 +	seen := make(map[string]bool, len(items))
 +	pending := []storedSMS{}
 +	push := []smsMessage{}
@@ -7721,6 +7769,10 @@ index 0000000..1c6a272
 +		if acks[id] {
 +			continue
 +		}
++		if b.initialized && !b.seen[id] {
++			b.labelLine(id, a.mu300CurrentNumber())
++		}
++		item.Message.SIMNumber = b.lines[id]
 +		if len(pending) < 256 {
 +			pending = append(pending, item)
 +		}
@@ -7731,6 +7783,7 @@ index 0000000..1c6a272
 +		}
 +	}
 +	b.seen, b.initialized = seen, true
++	b.saveLines(acks)
 +	a.mu.Lock()
 +	changed := len(a.messages) != len(pending)
 +	if !changed {
@@ -7917,7 +7970,8 @@ index 0000000..1c6a272
 +	calls, pollErr := a.mu300PollRefreshCalls()
 +	if pollErr != nil || len(calls) != 0 {
 +		a.mu300CallMu.Unlock()
-+		return 0, errors.New("finish calls before selecting SMS SIM; unknown call state blocks submission")
++		// The iOS app recognises this exact text, as in mu300SendSMS below.
++		return 0, errors.New("finish calls before sending SMS; unknown call state blocks submission")
 +	}
 +	err := a.mu300RequireCurrentSIM()
 +	a.mu300CallMu.Unlock()
@@ -8281,7 +8335,7 @@ index 0000000..54db0f6
 +}
 diff --git a/module/module-agent/mu300_sms_native_json.go b/module/module-agent/mu300_sms_native_json.go
 new file mode 100644
-index 0000000..9f57a58
+index 0000000..9c405ee
 --- /dev/null
 +++ b/module/module-agent/mu300_sms_native_json.go
 @@ -0,0 +1,82 @@
@@ -8359,7 +8413,7 @@ index 0000000..9f57a58
 +		// indices and collection time must never change delivery_id.
 +		identity, _ := json.Marshal([]string{"e5-v1", strconv.FormatInt(m.ID, 10), m.Identity, m.Number, stamp.UTC().Format(time.RFC3339Nano), m.Text})
 +		digest := sha256.Sum256(identity)
-+		message := smsMessage{SIMSlot: "SIM 1", Sender: m.Number, Content: m.Text, Timestamp: stamp.UTC(), DeliveryID: "mu300-e5-" + hex.EncodeToString(digest[:])}
++		message := smsMessage{SIMSlot: mu300SIMLabel, Sender: m.Number, Content: m.Text, Timestamp: stamp.UTC(), DeliveryID: "mu300-e5-" + hex.EncodeToString(digest[:])}
 +		if code := verificationCodePattern.FindStringSubmatch(m.Text); len(code) > 1 {
 +			message.Code = code[1]
 +		}
@@ -11268,18 +11322,19 @@ index ed8cb50..5974005 100644
  		return runtimeProfile{
  			Name:           "android-avf",
 diff --git a/module/module-agent/sms.go b/module/module-agent/sms.go
-index 2f0b57c..edc73e0 100644
+index 2f0b57c..30507ea 100644
 --- a/module/module-agent/sms.go
 +++ b/module/module-agent/sms.go
-@@ -16,6 +16,7 @@ import (
+@@ -16,6 +16,8 @@ import (
  )
  
  type smsMessage struct {
 +	SIMSlot    string    `json:"sim_slot,omitempty"`
++	SIMNumber  string    `json:"sim_number,omitempty"`
  	Sender     string    `json:"sender"`
  	Content    string    `json:"content"`
  	Code       string    `json:"code,omitempty"`
-@@ -88,6 +89,10 @@ func (a *agent) refreshSMSIfIdle() {
+@@ -88,6 +90,10 @@ func (a *agent) refreshSMSIfIdle() {
  }
  
  func (a *agent) refreshSMS() {
@@ -11290,7 +11345,7 @@ index 2f0b57c..edc73e0 100644
  	items, err := a.readAllSMS()
  	if err != nil {
  		a.mu.Lock()
-@@ -125,6 +130,10 @@ func (a *agent) mergeSMS(items []storedSMS) {
+@@ -125,6 +131,10 @@ func (a *agent) mergeSMS(items []storedSMS) {
  }
  
  func (a *agent) refreshStoredSMS(notice smsStorageRef) {
@@ -11301,7 +11356,7 @@ index 2f0b57c..edc73e0 100644
  	if notice.Memory != "SM" && notice.Memory != "ME" {
  		return
  	}
-@@ -181,6 +190,9 @@ func containsSMS(messages []smsMessage, candidate smsMessage) bool {
+@@ -181,6 +191,9 @@ func containsSMS(messages []smsMessage, candidate smsMessage) bool {
  }
  
  func (a *agent) readAllSMS() ([]storedSMS, error) {
@@ -11311,7 +11366,7 @@ index 2f0b57c..edc73e0 100644
  	if _, err := a.at.command("AT+CMGF=1", 3*time.Second); err != nil {
  		return nil, formatError("切换短信文本模式", err)
  	}
-@@ -330,6 +342,15 @@ func (a *agent) smsList(response http.ResponseWriter, request *http.Request) {
+@@ -330,6 +343,15 @@ func (a *agent) smsList(response http.ResponseWriter, request *http.Request) {
  	if !requireMethod(response, request, http.MethodGet) {
  		return
  	}
@@ -11327,7 +11382,7 @@ index 2f0b57c..edc73e0 100644
  	a.mu.RLock()
  	stored := append([]storedSMS(nil), a.messages...)
  	a.mu.RUnlock()
-@@ -350,15 +371,23 @@ func (a *agent) smsStatus(response http.ResponseWriter, request *http.Request) {
+@@ -350,15 +372,23 @@ func (a *agent) smsStatus(response http.ResponseWriter, request *http.Request) {
  	a.mu.RLock()
  	count, lastError := len(a.messages), a.smsError
  	a.mu.RUnlock()
@@ -11354,7 +11409,7 @@ index 2f0b57c..edc73e0 100644
  	var body struct {
  		Phone   string `json:"phone"`
  		Message string `json:"message"`
-@@ -375,6 +404,9 @@ func (a *agent) smsSend(response http.ResponseWriter, request *http.Request) {
+@@ -375,6 +405,9 @@ func (a *agent) smsSend(response http.ResponseWriter, request *http.Request) {
  }
  
  func (a *agent) sendSMSMessage(rawPhone, message string) (int, error) {
@@ -11364,7 +11419,7 @@ index 2f0b57c..edc73e0 100644
  	phone := normalizeDialNumber(rawPhone)
  	if phone == "" || len(phone) > 82 || strings.TrimSpace(message) == "" || len([]rune(message)) > 2000 {
  		return 0, errors.New("号码或短信内容无效")
-@@ -444,6 +476,15 @@ func (a *agent) smsAck(response http.ResponseWriter, request *http.Request) {
+@@ -444,6 +477,15 @@ func (a *agent) smsAck(response http.ResponseWriter, request *http.Request) {
  	if !decodeJSON(response, request, &body) {
  		return
  	}
@@ -11380,7 +11435,7 @@ index 2f0b57c..edc73e0 100644
  	requested := make(map[string]bool, len(body.IDs))
  	for _, id := range body.IDs {
  		if id != "" {
-@@ -485,6 +526,9 @@ func (a *agent) smsAck(response http.ResponseWriter, request *http.Request) {
+@@ -485,6 +527,9 @@ func (a *agent) smsAck(response http.ResponseWriter, request *http.Request) {
  }
  
  func (a *agent) deleteStoredSMS(item storedSMS) error {
@@ -11390,7 +11445,7 @@ index 2f0b57c..edc73e0 100644
  	if item.Memory == "ANDROID" {
  		return nil
  	}
-@@ -512,6 +556,10 @@ func (a *agent) smsSettings(response http.ResponseWriter, request *http.Request)
+@@ -512,6 +557,10 @@ func (a *agent) smsSettings(response http.ResponseWriter, request *http.Request)
  		writeError(response, http.StatusBadRequest, "缺少 auto_cleanup_me")
  		return
  	}
@@ -11401,7 +11456,7 @@ index 2f0b57c..edc73e0 100644
  	// 新协议始终在手机确认落盘后清理，旧客户端的开关请求只保留兼容响应。
  	a.mu.Lock()
  	a.smsAuto = true
-@@ -523,6 +571,10 @@ func (a *agent) smsClear(response http.ResponseWriter, request *http.Request) {
+@@ -523,6 +572,10 @@ func (a *agent) smsClear(response http.ResponseWriter, request *http.Request) {
  	if !requireMethod(response, request, http.MethodPost) {
  		return
  	}
@@ -11412,7 +11467,7 @@ index 2f0b57c..edc73e0 100644
  	if a.profile.AndroidTelecom {
  		a.mu.Lock()
  		totalBefore := len(a.messages)
-@@ -563,6 +615,15 @@ func (a *agent) simIdentity(response http.ResponseWriter, request *http.Request)
+@@ -563,6 +616,15 @@ func (a *agent) simIdentity(response http.ResponseWriter, request *http.Request)
  	if !requireMethod(response, request, http.MethodGet) {
  		return
  	}
@@ -12818,5 +12873,361 @@ index 0000000..0dbac33
 +	}
 +	if submits != 1 {
 +		t.Fatal("receipt storage failure triggered resubmission", submits)
++	}
++}
+diff --git a/module/module-agent/mu300_dial_status_test.go b/module/module-agent/mu300_dial_status_test.go
+new file mode 100644
+index 0000000..74a2293
+--- /dev/null
++++ b/module/module-agent/mu300_dial_status_test.go
+@@ -0,0 +1,132 @@
++package main
++
++import (
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++// The client retries nothing. It treats 409 as "no call was placed" and reads
++// the signed operation receipt only after a 5xx.
++func TestMU300DialStatusSeparatesRefusalFromUnknown(t *testing.T) {
++	const good = `{"number":"15550001111","operation_id":"op"}`
++	post := func(a *agent, body string) int {
++		w := httptest.NewRecorder()
++		a.dial(w, httptest.NewRequest("POST", "/api/calls/dial", strings.NewReader(body)))
++		return w.Code
++	}
++	build := func(t *testing.T, calls string, atd error) (*agent, *int) {
++		submitted := 0
++		return testMU300Calls(t, func(command string, _ time.Duration) (string, error) {
++			switch {
++			case command == "AT+CLCC":
++				return calls + "OK", nil
++			case command == "AT+CPIN?":
++				return "+CPIN: NOT READY\nOK", nil
++			case strings.HasPrefix(command, "ATD"):
++				submitted++
++				return "OK", atd
++			}
++			return "", errors.New("unexpected command")
++		}), &submitted
++	}
++	for _, tc := range []struct{ name, calls, body string }{
++		{"existing call", mu300TestActive, good},
++		{"invalid number", "", `{"number":"x","operation_id":"op"}`},
++		{"no operation", "", `{"number":"15550001111"}`},
++		{"other SIM", "", `{"number":"15550001111","operation_id":"op","sim_account":"1"}`},
++		{"SIM not ready", "", `{"number":"15550001111","operation_id":"op","sim_account":"0"}`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			a, submitted := build(t, tc.calls, nil)
++			// The same operation stays refused when it is sent again.
++			if first, again := post(a, tc.body), post(a, tc.body); first != http.StatusConflict || again != http.StatusConflict || *submitted != 0 {
++				t.Fatalf("%d then %d, %d submitted", first, again, *submitted)
++			}
++		})
++	}
++	for name, atd := range map[string]error{"accepted, never listed": nil, "no modem reply": errors.New("timeout")} {
++		t.Run(name, func(t *testing.T) {
++			a, submitted := build(t, "", atd)
++			if first, again := post(a, good), post(a, good); first != http.StatusBadGateway || again != http.StatusBadGateway || *submitted != 1 {
++				t.Fatalf("%d then %d, %d submitted", first, again, *submitted)
++			}
++			// Another number under the same operation was never attempted.
++			if code := post(a, strings.Replace(good, "1111", "2222", 1)); code != http.StatusConflict || *submitted != 1 {
++				t.Fatalf("reused operation: %d", code)
++			}
++			if r, ok, err := a.mu300Operations.lookup("local", "op"); err != nil || !ok || r.Status != "unknown" {
++				t.Fatalf("receipt %+v %v %v", r, ok, err)
++			}
++		})
++	}
++	t.Run("receipt not saved before dialing", func(t *testing.T) {
++		a, submitted := build(t, "", nil)
++		file := filepath.Join(t.TempDir(), "file")
++		if err := os.WriteFile(file, nil, 0600); err != nil {
++			t.Fatal(err)
++		}
++		a.mu300Operations.directory = filepath.Join(file, "calls")
++		if code := post(a, good); code != http.StatusConflict || *submitted != 0 {
++			t.Fatalf("%d, %d submitted", code, *submitted)
++		}
++	})
++	t.Run("receipt not saved after dialing", func(t *testing.T) {
++		a, submitted := build(t, "", nil)
++		directory := a.mu300Operations.directory
++		command := a.callControlCommand
++		a.callControlCommand = func(c string, timeout time.Duration) (string, error) {
++			if strings.HasPrefix(c, "ATD") {
++				if err := os.RemoveAll(directory); err != nil {
++					t.Fatal(err)
++				}
++				if err := os.WriteFile(directory, nil, 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			return command(c, timeout)
++		}
++		if code := post(a, good); code != http.StatusBadGateway || *submitted != 1 {
++			t.Fatalf("%d, %d submitted", code, *submitted)
++		}
++	})
++}
++
++func TestMU300LongPollLimitLeavesOtherProfilesAlone(t *testing.T) {
++	for profile, want := range map[string]int{"mu300-openwrt": 8, "android-avf": 2} {
++		a := testMU300Calls(t, nil)
++		a.profile, a.started = runtimeProfileFrom(profile), time.Now()
++		a.at, a.callChanged = newATPort("mu300-atd"), make(chan struct{})
++		server := httptest.NewServer(a.routes(testLogger()))
++		client := &http.Client{Transport: &http.Transport{}}
++		codes := make(chan int, 9)
++		for range 9 {
++			go func() {
++				resp, err := client.Get(server.URL + "/api/calls/events?after=0&timeout_ms=700")
++				if err != nil {
++					codes <- 0
++					return
++				}
++				resp.Body.Close()
++				codes <- resp.StatusCode
++			}()
++		}
++		admitted := 0
++		for range 9 {
++			if code := <-codes; code == http.StatusOK {
++				admitted++
++			} else if code != http.StatusServiceUnavailable {
++				t.Fatalf("%s: HTTP %d", profile, code)
++			}
++		}
++		server.Close()
++		if admitted != want {
++			t.Errorf("%s admitted %d polls, want %d", profile, admitted, want)
++		}
++	}
++}
+diff --git a/module/module-agent/mu300_sms_lines.go b/module/module-agent/mu300_sms_lines.go
+new file mode 100644
+index 0000000..024fbba
+--- /dev/null
++++ b/module/module-agent/mu300_sms_lines.go
+@@ -0,0 +1,63 @@
++package main
++
++import (
++	"encoding/json"
++	"path/filepath"
++)
++
++// The native inbox does not say which SIM received a message. Record the line's
++// own number once, when a message arrives while the Agent is watching, so that a
++// later SIM swap cannot relabel it. Messages already present in the first scan
++// after a start may belong to an earlier SIM: their number stays unknown.
++// The file is private, holds no sender or text, and is never logged.
++const (
++	mu300SMSLineFile  = "lines.json"
++	mu300SMSLineLimit = 4096
++)
++
++// An unreadable file only loses labels. It never blocks message delivery.
++func (b *mu300SMSBackend) loadLines() {
++	if b.lines != nil {
++		return
++	}
++	b.lines = map[string]string{}
++	data, err := readMU300PrivateFile(filepath.Join(b.state, mu300SMSLineFile), 1<<20)
++	var saved map[string]string
++	if err != nil || json.Unmarshal(data, &saved) != nil {
++		return
++	}
++	for id, number := range saved {
++		if mu300SMSPhone.MatchString(number) {
++			b.lines[id] = number
++		}
++	}
++}
++
++func (b *mu300SMSBackend) labelLine(id, number string) {
++	if b.lines[id] != "" || !mu300SMSPhone.MatchString(number) {
++		return
++	}
++	b.lines[id], b.linesUnsaved = number, true
++}
++
++// Acknowledged messages are never served again. A failed save is retried on the
++// next scan; until then a restart would leave the number unknown, not wrong.
++func (b *mu300SMSBackend) saveLines(acks map[string]bool) {
++	for id := range b.lines {
++		if acks[id] || (len(b.lines) > mu300SMSLineLimit && !b.seen[id]) {
++			delete(b.lines, id)
++			b.linesUnsaved = true
++		}
++	}
++	if b.linesUnsaved && b.save(mu300SMSLineFile, b.lines) == nil {
++		b.linesUnsaved = false
++	}
++}
++
++// Exactly the number the SIM roster shows now, or empty when it shows none.
++func (a *agent) mu300CurrentNumber() string {
++	if slots := a.mu300HeartbeatSIMSlots(); slots != nil && len(*slots) == 1 {
++		return (*slots)[0].Number
++	}
++	return ""
++}
+diff --git a/module/module-agent/mu300_sms_lines_test.go b/module/module-agent/mu300_sms_lines_test.go
+new file mode 100644
+index 0000000..4750821
+--- /dev/null
++++ b/module/module-agent/mu300_sms_lines_test.go
+@@ -0,0 +1,143 @@
++package main
++
++import (
++	"encoding/json"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func smsLineSIM(a *agent, number string) {
++	a.mu300ObserveSIM("+CPIN: READY\nOK", nil, time.Now(), true)
++	a.mu.Lock()
++	a.modem.SIMInserted, a.modem.PhoneNumber, a.modem.PhoneNumberStatus = true, number, "available"
++	if number == "" {
++		a.modem.PhoneNumberStatus = "not_provided"
++	}
++	a.mu.Unlock()
++}
++
++// Wire values, keyed by message text.
++func smsLineNumbers(t *testing.T, a *agent) map[string]any {
++	t.Helper()
++	w := httptest.NewRecorder()
++	a.smsList(w, httptest.NewRequest("GET", "/api/sms", nil))
++	var messages []map[string]any
++	if err := json.Unmarshal(w.Body.Bytes(), &messages); err != nil {
++		t.Fatal(w.Body.String())
++	}
++	result := map[string]any{}
++	for _, m := range messages {
++		if m["sim_slot"] != mu300SIMLabel {
++			t.Fatalf("slot %v", m["sim_slot"])
++		}
++		result[m["content"].(string)] = m["sim_number"]
++	}
++	return result
++}
++
++func TestMU300SMSNumberIsFixedWhenTheMessageArrives(t *testing.T) {
++	a := smsFixture(t)
++	writeSMSFixture(t, a, "000001", "mt", "before start")
++	smsLineSIM(a, "+15550009999")
++	a.mu300RefreshSMS()
++	writeSMSFixture(t, a, "000002", "mt", "first SIM")
++	a.mu300RefreshSMS()
++	smsLineSIM(a, "")
++	writeSMSFixture(t, a, "000003", "mt", "number not provided")
++	a.mu300RefreshSMS()
++	smsLineSIM(a, "15550008888") // swapped
++	writeSMSFixture(t, a, "000004", "mt", "second SIM")
++	a.mu300RefreshSMS()
++	want := map[string]any{"before start": nil, "first SIM": "+15550009999", "number not provided": nil, "second SIM": "15550008888"}
++	check := func(a *agent) {
++		t.Helper()
++		got := smsLineNumbers(t, a)
++		for text, number := range want {
++			if got[text] != number {
++				t.Fatalf("%q has %v, want %v", text, got[text], number)
++			}
++		}
++	}
++	check(a)
++	roster, _ := json.Marshal(a.mu300HeartbeatSIMSlots())
++	if !strings.Contains(string(roster), `"label":"SIM 1"`) || !strings.Contains(string(roster), `"number":"15550008888"`) {
++		t.Fatalf("roster %s", roster)
++	}
++
++	restarted := smsFixture(t)
++	restarted.mu300SMS.pool, restarted.mu300SMS.state = a.mu300SMS.pool, a.mu300SMS.state
++	smsLineSIM(restarted, "15550008888")
++	restarted.mu300RefreshSMS()
++	restarted.mu300RefreshSMS()
++	check(restarted)
++
++	file := filepath.Join(a.mu300SMS.state, mu300SMSLineFile)
++	info, err := os.Stat(file)
++	if err != nil || info.Mode().Perm() != 0600 {
++		t.Fatalf("line file %v %v", info, err)
++	}
++	for _, m := range restarted.messages {
++		if _, err := restarted.mu300AckSMS([]string{m.Message.DeliveryID}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	restarted.mu300RefreshSMS()
++	if data, _ := os.ReadFile(file); string(data) != "{}" {
++		t.Fatalf("acknowledged messages keep their number: %d bytes", len(data))
++	}
++}
++
++func TestMU300SMSLineFileNeverBlocksDelivery(t *testing.T) {
++	for name, content := range map[string]string{"older state": "", "damaged": "{", "wrong type": "[]", "unsafe value": `{"x":"bad\nvalue"}`} {
++		t.Run(name, func(t *testing.T) {
++			a := smsFixture(t)
++			if err := os.MkdirAll(a.mu300SMS.state, 0700); err != nil {
++				t.Fatal(err)
++			}
++			if content != "" {
++				if err := os.WriteFile(filepath.Join(a.mu300SMS.state, mu300SMSLineFile), []byte(content), 0600); err != nil {
++					t.Fatal(err)
++				}
++			}
++			writeSMSFixture(t, a, "000001", "mt", "fixture")
++			a.mu300RefreshSMS()
++			if a.smsError != "" || len(a.messages) != 1 || a.messages[0].Message.SIMNumber != "" || len(a.mu300SMS.lines) != 0 {
++				t.Fatal("message lost or labelled from a bad file")
++			}
++			data, _ := json.Marshal(a.messages[0].Message)
++			if strings.Contains(string(data), "sim_number") {
++				t.Fatal("unknown number must be omitted")
++			}
++		})
++	}
++}
++
++func TestMU300SMSFailedLineSaveIsRetried(t *testing.T) {
++	a := smsFixture(t)
++	smsLineSIM(a, "15550009999")
++	a.mu300RefreshSMS()
++	writeSMSFixture(t, a, "000001", "mt", "fixture")
++	state := a.mu300SMS.state
++	if err := os.WriteFile(state, nil, 0600); err != nil { // a file where the directory belongs
++		t.Fatal(err)
++	}
++	a.mu300SMS.mu.Lock()
++	a.mu300SMS.labelLine("fixture-id", "15550009999")
++	a.mu300SMS.saveLines(nil)
++	unsaved := a.mu300SMS.linesUnsaved
++	a.mu300SMS.mu.Unlock()
++	if !unsaved {
++		t.Fatal("a failed save was forgotten")
++	}
++	if err := os.Remove(state); err != nil {
++		t.Fatal(err)
++	}
++	a.mu300RefreshSMS()
++	if a.mu300SMS.linesUnsaved || a.messages[0].Message.SIMNumber != "15550009999" {
++		t.Fatal("label was not saved on the next scan")
 +	}
 +}

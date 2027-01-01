@@ -35,6 +35,18 @@ return baseclass.extend({
    }
    return Math.max(0, pairDeadline - performance.now());
   }
+  // The phone checks the code's expiry and every request time against its own
+  // clock. A device that is off by more than 30 s cannot pair or stay connected.
+  // The reading, in whole seconds, was taken between asked and answered, so a
+  // slow reply is not mistaken for skew.
+  function clockProblem(deviceTime, asked, answered) {
+   if (!Number.isFinite(deviceTime) || deviceTime <= 0) return '无法读取设备时间，未开启配对窗口。请重启 AirSIM 服务后重试。';
+   var ahead = deviceTime * 1000 - answered, behind = asked - deviceTime * 1000 - 999, off = Math.max(ahead, behind);
+   if (off <= 30000) return '';
+   var seconds = Math.round(off / 1000), minutes = Math.round(seconds / 60), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
+   var size = days ? days + ' 天' : hours ? hours + ' 小时 ' + minutes % 60 + ' 分钟' : seconds >= 120 ? minutes + ' 分钟' : seconds + ' 秒';
+   return '设备时间比这台电脑' + (ahead > behind ? '快' : '慢') + '约 ' + size + '，未开启配对窗口。请先在“系统 → 系统”中校准设备时间，再获取配对码。AirSIM 不会修改系统时间。';
+  }
   function text(key, tag, className, content) {
    nodes[key] = E(tag, { 'class': className || '' }, content || '');
    return nodes[key];
@@ -154,6 +166,12 @@ return baseclass.extend({
    pending = action; refresh(current);
    message('pending', action === 'start' ? '正在启动服务' : action === 'stop' ? '正在关闭服务' : action === 'number_refresh' ? '正在读取 SIM 号码' : '正在更新配对状态', action === 'start' ? '首次启动可能需要约一分钟，请稍候。' : '正在等待设备确认…');
    try {
+    if (action === 'pair_start') {
+     var asked = Date.now(), state = await getStatus(), problem = clockProblem(state.device_time, asked, Date.now());
+     refresh(state);
+     if (!ready(state)) throw new Error('服务未就绪，未开启配对窗口。请检查服务状态后重试。');
+     if (problem) throw new Error(problem);
+    }
     var result = await actions[action]();
     if (result.error) throw new Error(result.error);
     if (action === 'start') {

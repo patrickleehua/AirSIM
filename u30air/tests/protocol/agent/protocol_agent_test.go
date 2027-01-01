@@ -24,6 +24,7 @@ type protocolModem struct {
 	state int
 	polls int
 	ghost bool // ATD is accepted but CLCC never lists the call
+	noSIM bool
 	log   []string
 	sms   int
 }
@@ -64,6 +65,8 @@ func (m *protocolModem) at(command string, _ time.Duration) (string, error) {
 	case strings.HasPrefix(command, "AT+VTS="):
 		m.log = append(m.log, command)
 		return "OK", nil
+	case command == "AT+CPIN?" && m.noSIM:
+		return "+CPIN: SIM PIN\nOK", nil
 	case command == "AT+CPIN?":
 		return "+CPIN: READY\nOK", nil
 	case command == "AT+CNUM":
@@ -161,36 +164,47 @@ func TestProtocolCloudRegistrationMatchesStrictSchema(t *testing.T) {
 	}
 }
 
-func TestProtocolGapAmbiguousDialLooksLikeRefusal(t *testing.T) {
+// AirSIMAPI.canQueryUnknownDial reads the receipt only after a 5xx, so an
+// uncertain dial needs one and a definite refusal must not look like one.
+func TestProtocolUncertainDialIsNotARefusal(t *testing.T) {
 	a, m := protocolAgent(t)
 	m.ghost = true
 	h := a.routes(testLogger())
-	code, out := protocolDo(h, "POST", "/api/calls/dial", `{"number":"15550001111","operation_id":"op-ghost"}`)
+	const body = `{"number":"15550001111","operation_id":"op-ghost"}`
+	for range 2 { // the same operation again must not dial again
+		if code, out := protocolDo(h, "POST", "/api/calls/dial", body); code != http.StatusBadGateway {
+			t.Fatalf("uncertain dial: HTTP %d %s", code, out)
+		}
+	}
 	if len(m.log) != 1 || m.log[0] != "ATD" {
 		t.Fatalf("modem log %v", m.log)
 	}
-	_, status := protocolDo(h, "GET", "/api/calls/operation?operation_id=op-ghost", "")
-	if !strings.Contains(status, `"status":"unknown"`) {
+	if _, status := protocolDo(h, "GET", "/api/calls/operation?operation_id=op-ghost", ""); !strings.Contains(status, `"status":"unknown"`) {
 		t.Fatalf("operation receipt: %s", status)
 	}
-	// AirSIMAPI.canQueryUnknownDial only queries the receipt after a 5xx.
-	gap(t, "dial-ambiguous-409", code >= 500, fmt.Sprintf("ATD was sent, yet HTTP %d: %s", code, strings.TrimSpace(out)))
+	m.ring("15550002222")
+	if code, out := protocolDo(h, "POST", "/api/calls/dial", `{"number":"15550001111","operation_id":"op-busy"}`); code != http.StatusConflict || len(m.log) != 1 {
+		t.Fatalf("refused dial: HTTP %d %s, modem log %v", code, out, m.log)
+	}
 }
 
-func TestProtocolGapLongPollCapacity(t *testing.T) {
+func TestProtocolLongPollsForSeveralPhones(t *testing.T) {
 	a, _ := protocolAgent(t)
 	s := httptest.NewServer(a.routes(testLogger()))
 	defer s.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	// One iPhone holds exactly these two: AppModel and LocalDeviceDirectory.
-	for _, path := range []string{"/api/events", "/api/calls/events"} {
-		r, _ := http.NewRequestWithContext(ctx, "GET", s.URL+path+"?after=0&timeout_ms=5000", nil)
-		go func() {
-			if resp, err := http.DefaultClient.Do(r); err == nil {
-				resp.Body.Close()
-			}
-		}()
+	// Three pairs are two phones, one of them back after a silent Wi-Fi drop.
+	for range 3 {
+		for _, path := range []string{"/api/events", "/api/calls/events"} {
+			r, _ := http.NewRequestWithContext(ctx, "GET", s.URL+path+"?after=0&timeout_ms=5000", nil)
+			go func() {
+				if resp, err := http.DefaultClient.Do(r); err == nil {
+					resp.Body.Close()
+				}
+			}()
+		}
 	}
 	time.Sleep(300 * time.Millisecond)
 	resp, err := http.Get(s.URL + "/api/calls/events?after=0&timeout_ms=100")
@@ -198,32 +212,38 @@ func TestProtocolGapLongPollCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	gap(t, "long-poll-capacity", resp.StatusCode == 200,
-		fmt.Sprintf("a second iPhone, or the same one after a silent Wi-Fi drop, gets HTTP %d", resp.StatusCode))
+	if resp.StatusCode != 200 {
+		t.Fatalf("another poll got HTTP %d", resp.StatusCode)
+	}
 }
 
-func TestProtocolGapSMSErrorTextDuringCall(t *testing.T) {
+// iOS shows known English text and any Chinese text. Everything else becomes
+// "unconfirmed, ask the recipient", which is wrong when nothing was sent.
+func TestProtocolSMSRefusalsAreExplained(t *testing.T) {
 	a, m := protocolAgent(t)
 	swift, err := os.ReadFile(filepath.Join(os.Getenv("PROTOCOL_REPO"), "iOS/AirSIM/SMSConversationPresentation.swift"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.ring("15550001111")
 	h := a.routes(testLogger())
-	known := func(account string) (string, bool) {
-		_, out := protocolDo(h, "POST", "/api/sms/send", `{"phone":"15550001111","message":"fixture"`+account+`}`)
+	check := func(account string) {
+		t.Helper()
+		code, out := protocolDo(h, "POST", "/api/sms/send", `{"phone":"15550001111","message":"fixture"`+account+`}`)
 		var v struct{ Error string }
-		if json.Unmarshal([]byte(out), &v) != nil || v.Error == "" {
-			t.Fatalf("no error text: %s", out)
+		if json.Unmarshal([]byte(out), &v) != nil || v.Error == "" || code == 200 || m.sms != 0 {
+			t.Fatalf("not refused: %d %s, %d sent", code, out, m.sms)
 		}
-		return v.Error, strings.Contains(string(swift), `"`+strings.ToLower(v.Error)+`"`)
+		chinese := strings.ContainsFunc(v.Error, func(r rune) bool { return r >= 0x3400 && r <= 0x9fff })
+		if !chinese && !strings.Contains(string(swift), `"`+strings.ToLower(v.Error)+`"`) {
+			t.Errorf("iOS shows \"unconfirmed\" for %q", v.Error)
+		}
 	}
-	if text, ok := known(""); !ok {
-		t.Fatalf("iOS no longer recognises %q", text)
-	}
+	m.noSIM = true
+	check(`,"sim_account":"0"`)
+	m.ring("15550001111")
+	check("")
 	// iOS always names account "0" once it has the SIM roster.
-	text, ok := known(`,"sim_account":"0"`)
-	gap(t, "sms-error-text", ok && m.sms == 0, fmt.Sprintf("nothing was sent, but iOS shows \"unconfirmed\" for %q", text))
+	check(`,"sim_account":"0"`)
 }
 
 func TestProtocolGapRepeatedSMSReportedAsSent(t *testing.T) {
@@ -239,29 +259,34 @@ func TestProtocolGapRepeatedSMSReportedAsSent(t *testing.T) {
 }
 
 // iOS SMSReplyLine.suggested matches number, then sub id, then a "SIM n" slot
-// that the roster must also show, by slot_index or by a label of that form.
-func TestProtocolGapSMSLineMatchesRoster(t *testing.T) {
+// that the roster must also show, here by its label.
+func TestProtocolSMSLineMatchesRoster(t *testing.T) {
 	a, _ := protocolAgent(t)
-	writeSMSFixture(t, a, "000001", "mt", "fixture")
-	a.mu300RefreshSMS()
+	writeSMSFixture(t, a, "000001", "mt", "before start")
 	a.mu300RefreshModemWithSignal(func() *int { return nil })
+	a.mu300RefreshSMS()
+	writeSMSFixture(t, a, "000002", "mt", "arrived")
+	a.mu300RefreshSMS()
 	slots, err := json.Marshal(a.mu300HeartbeatSIMSlots())
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, sms := protocolDo(a.routes(testLogger()), "GET", "/api/sms", "")
 	var roster, messages []map[string]any
-	if json.Unmarshal(slots, &roster) != nil || json.Unmarshal([]byte(sms), &messages) != nil || len(roster) != 1 || len(messages) != 1 {
+	if json.Unmarshal(slots, &roster) != nil || json.Unmarshal([]byte(sms), &messages) != nil || len(roster) != 1 || len(messages) != 2 {
 		t.Fatalf("roster %s messages %s", slots, sms)
 	}
-	// A later reply also carries the roster number, and iOS files threads by
-	// number first. So both sides must agree on it, or neither may have one.
-	message, slot := messages[0], roster[0]
-	index, hasIndex := slot["slot_index"].(float64)
-	matches := message["sim_number"] == slot["number"] && (slot["number"] != nil ||
-		message["sim_slot"] == slot["label"] || (hasIndex && message["sim_slot"] == fmt.Sprintf("SIM %d", int(index)+1)))
-	gap(t, "sms-reply-line", matches, fmt.Sprintf("message sim_slot=%v sim_number=%v, roster label=%v number=%v slot_index=%v",
-		message["sim_slot"], message["sim_number"], slot["label"], slot["number"], slot["slot_index"]))
+	slot := roster[0]
+	for _, message := range messages {
+		// Only a message that arrived while the Agent ran has a proven number.
+		want := slot["number"]
+		if message["content"] == "before start" {
+			want = nil
+		}
+		if slot["number"] == nil || message["sim_number"] != want || message["sim_slot"] != slot["label"] || slot["label"] != "SIM 1" {
+			t.Errorf("message %v, roster %v", message, slot)
+		}
+	}
 }
 
 // Serves the Agent for the gateway's live test. Skipped unless asked for.
@@ -271,8 +296,10 @@ func TestProtocolServe(t *testing.T) {
 		t.Skip("helper process for the live test")
 	}
 	a, m := protocolAgent(t)
-	writeSMSFixture(t, a, "000001", "mt", "fixture 123456")
 	a.mu300RefreshModemWithSignal(func() *int { return nil })
+	a.mu300RefreshSMS() // the message below arrives while the Agent runs
+	writeSMSFixture(t, a, "000001", "mt", "fixture 123456")
+	a.mu300RefreshSMS()
 	go a.mu300PollLoop()
 	go a.mu300SMSPollLoop()
 	mux := http.NewServeMux()

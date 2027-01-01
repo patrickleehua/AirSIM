@@ -10,7 +10,7 @@ R28 及此前的 MU300 心跳没有 `sim_slots`，而新版客户端的云端自
 设备无法通话。新实现通过原有认证心跳上传实际确认的当前单卡账户：
 
 ```json
-{"sim_slots":[{"id":"0","label":"MU300 当前 SIM","default":true,"is_default_voice":true,"is_default_sms":true}]}
+{"sim_slots":[{"id":"0","label":"SIM 1","default":true,"is_default_voice":true,"is_default_sms":true}]}
 ```
 
 `0` 是已有原生单卡/SMS 路径的账户标识，不是 ICCID、号码或 Android subscription ID。

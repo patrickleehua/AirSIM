@@ -69,9 +69,6 @@ func step(_ name: String, _ body: () async throws -> Void) async {
     catch let error as Failure { print("FAIL \(name): \(error.text)") }
     catch { print("FAIL \(name): \(error)") }
 }
-func gap(_ id: String, _ met: Bool, _ detail: String) {
-    print(met ? "RESOLVED \(id)" : "GAP \(id): \(detail)")
-}
 
 /// The app only accepts private addresses. Swap the socket destination, after
 /// the app has signed the request, and keep the app's own HTTP transport.
@@ -130,8 +127,9 @@ func live(_ ports: [UInt16]) async {
         let result = try await pair(cloudRegistration(vowlanSecret: secretText), code: try await openWindow())
         try require(result.registrationConfirmed && result.agentID == agentID, "unconfirmed")
     }
-    do {
-        // Same gateway, but its clock is two hours slow.
+    // An iOS rule the gateway cannot change: LuCI therefore refuses to open a
+    // window while the clocks differ (u30air/gateway/scripts/overview.test.mjs).
+    await step("pairing: a gateway clock two hours slow is refused as expired") {
         let slow: SamsungPairingClient.Transport = { endpoint, body, method, path, timeout in
             let data = try await toLoopback(endpoint, body, method, path, timeout)
             guard path.hasSuffix("info"), var info = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -139,9 +137,11 @@ func live(_ ports: [UInt16]) async {
             info["expires_at"] = expires - 7_200_000; info["server_time"] = now - 7_200_000
             return try JSONSerialization.data(withJSONObject: info)
         }
-        _ = try await pair(.local(vowlanSecret: secretText), code: try await openWindow(), transport: slow)
-        gap("pairing-clock-skew", true, "")
-    } catch { gap("pairing-clock-skew", false, "gateway clock 2 h slow: iOS stops with \(error)") }
+        do {
+            _ = try await pair(.local(vowlanSecret: secretText), code: try await openWindow(), transport: slow)
+            throw Failure(text: "iOS now accepts the skew: review the 30 s check in LuCI")
+        } catch SamsungPairingClientError.expired {}
+    }
 
     guard let endpoint = try? VoWLANEndpoint(host: host, controlPort: control, pcmPort: pcm),
           let credential = try? VoWLANCredential(secret: secret) else { print("FAIL setup"); return }
@@ -171,9 +171,8 @@ func live(_ ports: [UInt16]) async {
         try require(messages.count == 1 && messages[0].code == "123456", "\(messages)")
         var message = messages[0]; message.sourceAgentID = id
         let line = SMSReplyLine.suggested(for: message, candidates: slots.map { $0.smsLine(agentID: id) })
-        gap("sms-reply-line", line?.conversation(with: message.sender) == message.conversationKey, line == nil
-            ? "no line matches the received SMS, so every reply needs a manual line choice"
-            : "the reply is filed in a different thread from the SMS it answers")
+        guard let line else { throw Failure(text: "no line matches the received SMS") }
+        try require(line.conversation(with: message.sender) == message.conversationKey, "the reply is filed in another thread")
         try await api.acknowledgeMessages(ids: messages.compactMap(\.deliveryID))
         try require(try await api.messages().isEmpty, "acknowledged SMS returned")
         let sent = try await api.sendSMS(to: "15550001111", message: "fixture reply", simAccount: slots.first?.id)
@@ -229,7 +228,7 @@ func live(_ ports: [UInt16]) async {
         do { _ = try await api.sendSMS(to: "15550001111", message: "x", simAccount: slots.first?.id); throw Failure(text: "sent") }
         catch let APIError.http(502, detail) {
             let shown = SMSSubmissionFeedback.make(detail: detail ?? "", recipient: "15550001111", startedAt: Date(), now: Date())
-            gap("sms-error-text", shown.message.contains("请先结束通话"), "iOS shows: \(shown.message)")
+            try require(shown.message.contains("请先结束通话"), "iOS shows: \(shown.message)")
         }
     }
     await step("hangup: repeated command is harmless, history ends and is acknowledged") {
@@ -258,14 +257,17 @@ func live(_ ports: [UInt16]) async {
         try require(try await api.rejectCall(callID: call?.id).rejected, "not rejected")
         try require(try await wait("idle").history?.first { $0.id == call?.id }?.missed == true, "not in missed history")
     }
-    await step("dial accepted by the modem but never confirmed") {
+    await step("dial accepted by the modem but never confirmed: receipt read, no redial") {
+        func dials() async throws -> Int { (try await sim(agent, "log")["log"] as? [String] ?? []).filter { $0 == "ATD" }.count }
+        let before = try await dials(), operation = UUID().uuidString.lowercased()
         _ = try await sim(agent, "ghost")
         do {
-            _ = try await api.dialOwnedCall(number: "15550001111", operationID: UUID().uuidString.lowercased(),
-                simAccount: nil, expectedAgentID: id)
+            _ = try await api.dialOwnedCall(number: "15550001111", operationID: operation, simAccount: nil, expectedAgentID: id)
             throw Failure(text: "receipt for an unconfirmed call")
-        } catch let error as APIError { gap("dial-ambiguous-409", false, "iOS reports a plain failure: \(error)") }
-        catch DialOperationRecoveryError.unknown { gap("dial-ambiguous-409", true, "") }
+        } catch DialOperationRecoveryError.unknown {} // thrown only for a verified signed receipt
+        try require(try await dials() == before + 1, "ATD was not sent exactly once")
+        let receipt = try await api.queryDialOperation(agentID: id, operationID: operation)
+        try require(receipt.status == "unknown" && receipt.androidID == nil, "\(receipt)")
     }
 }
 

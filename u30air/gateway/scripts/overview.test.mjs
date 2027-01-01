@@ -109,3 +109,25 @@ test('U30 AirSIM panel sends heartbeat only on explicit click and preserves call
   t.setState(state);await t.poll();assert.equal(heartbeat.disabled,true);const count=t.requests.length;await heartbeat.attrs.click();assert.equal(t.requests.length,count);
  }
 });
+
+test('pairing opens only when the device and browser clocks agree within 30 seconds',async()=>{
+ const pair=t=>t.elements.find(x=>x.tag==='button'&&x.textContent==='获取配对码').attrs.click();
+ const opened={...idle(),pairing:{code:'012345',remaining_ms:120000}};
+ const at=offset=>Math.floor((Date.now()+offset)/1000);
+ for(const [offset,expected] of [[-7200000,/慢约 2 小时 0 分钟/],[-32000,/慢约 3\d 秒/],[7200000,/快约 2 小时 0 分钟/],[32000,/快约 3\d 秒/],[-600000,/慢约 10 分钟/],[-20000*86400000,/慢约 20000 天/]]){
+  const t=setup({...idle(),device_time:at(offset)});await pair(t);
+  assert.equal(t.requests.length,0);assert.match(t.root.textContent,expected);assert.match(t.root.textContent,/校准设备时间/);
+  assert.ok(!t.elements.some(n=>n.className==='as-code is-active'));
+ }
+ for(const device_time of [undefined,null,0,'1700000000',NaN]){ // an older service, or an unreadable clock
+  const t=setup({...idle(),device_time});await pair(t);
+  assert.equal(t.requests.length,0);assert.match(t.root.textContent,/无法读取设备时间/);
+ }
+ for(const offset of [-28000,0,28000]){
+  const t=setup({...idle(),device_time:at(offset)});
+  t.setReply(async()=>{t.setState({...opened,device_time:at(offset)});return {code:'012345'}});await pair(t);
+  assert.deepEqual(t.requests,[{method:'pair_start',args:[]}]);assert.match(t.root.textContent,/配对码已就绪/);
+ }
+ const stopped=setup({...idle(),device_time:at(0)});stopped.setState({running:false});await pair(stopped);
+ assert.equal(stopped.requests.length,0);assert.match(stopped.root.textContent,/服务未就绪/);
+});
