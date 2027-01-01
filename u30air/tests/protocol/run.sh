@@ -1,0 +1,56 @@
+#!/bin/sh
+# iOS client <-> U30 Air gateway contract, simulated on this computer only.
+#   run.sh             known gaps are reported, anything else must pass
+#   PROTOCOL_STRICT=1  known gaps fail too
+#   run.sh --update    rewrite fixtures/ios-client.json from the iOS sources
+# Nothing is written to iOS/, module/ or u30air/gateway/: tests are overlaid.
+set -eu
+PROTOCOL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PROTOCOL_REPO=$(CDPATH= cd -- "$PROTOCOL_DIR/../../.." && pwd)
+GATEWAY=$PROTOCOL_REPO/u30air/gateway
+export PROTOCOL_DIR PROTOCOL_REPO
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/airsim-protocol.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+trap 'exit 1' HUP INT TERM
+
+PROTOCOL_IOS_CLIENT=
+if [ "$(uname -s)" = Darwin ] && command -v xcrun >/dev/null && xcrun --find swiftc >/dev/null 2>&1; then
+  sh "$PROTOCOL_DIR/ios/build.sh" "$PROTOCOL_REPO" "$TMP"
+  PROTOCOL_IOS_CLIENT=$TMP/ios-client
+  "$PROTOCOL_IOS_CLIENT" fixture >"$TMP/ios-client.json"
+  [ "${1:-}" != --update ] || cp "$TMP/ios-client.json" "$PROTOCOL_DIR/fixtures/ios-client.json"
+  cmp "$TMP/ios-client.json" "$PROTOCOL_DIR/fixtures/ios-client.json" ||
+    { echo "iOS output changed: review it, then run $0 --update" >&2; exit 1; }
+else
+  echo "swiftc not available: using the committed iOS fixture, without the live client"
+fi
+export PROTOCOL_IOS_CLIENT
+
+# The same preserved baseline and patch the gateway build uses. To try a fix
+# first, point PROTOCOL_AGENT_TREE at an already patched tree; it is copied.
+mkdir "$TMP/agent"
+if [ -n "${PROTOCOL_AGENT_TREE:-}" ]; then
+  cp -R "$PROTOCOL_AGENT_TREE/module" "$TMP/agent/"
+else
+  tar -xzf "$GATEWAY/third_party/airsim-agent-base.tar.gz" -C "$TMP/agent"
+  git -C "$TMP/agent" init -q
+  git -C "$TMP/agent" apply "$GATEWAY/patches/AirSIM-mu300.patch"
+fi
+AGENT=$TMP/agent/module/module-agent
+cp "$PROTOCOL_DIR/agent/protocol_agent_test.go" "$AGENT/"
+PROTOCOL_AGENT_TEST=$TMP/agent.test
+export PROTOCOL_AGENT_TEST
+STATUS=0
+(cd "$AGENT" && go test -c -o "$PROTOCOL_AGENT_TEST" .)
+(cd "$AGENT" && "$PROTOCOL_AGENT_TEST" -test.v -test.run '^TestProtocol') || STATUS=1
+
+cat >"$TMP/overlay.json" <<JSON
+{"Replace": {
+  "$GATEWAY/internal/pairing/zz_protocol_test.go": "$PROTOCOL_DIR/gateway/pairing_contract_test.go",
+  "$GATEWAY/internal/gateway/zz_protocol_test.go": "$PROTOCOL_DIR/gateway/gateway_contract_test.go",
+  "$GATEWAY/cmd/airsim-mu300d/zz_protocol_test.go": "$PROTOCOL_DIR/gateway/live_contract_test.go"
+}}
+JSON
+cd "$GATEWAY"
+go test -count=1 -v -overlay "$TMP/overlay.json" -run '^TestProtocol' ./internal/pairing ./internal/gateway ./cmd/airsim-mu300d || STATUS=1
+exit $STATUS
