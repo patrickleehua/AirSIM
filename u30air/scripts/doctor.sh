@@ -493,7 +493,7 @@ explain() {
         kernel-config-mismatch) echo '内核版本号对得上，但编译配置不同：现有音频驱动不能装，也不要强行加载。' ;;
         kernel-build-not-audited) echo '是原版 6.18.67，不是审核过的通话专用内核：现有音频安装器会拒绝。' ;;
         kernel-modules-mismatch) echo '内核自带的声音模块与审核版本不同：音频安装器会拒绝。' ;;
-        kernel-unsupported) echo '当前内核没有可用的通话音频驱动：可先做不含声音的功能，换内核需另行批准。' ;;
+        kernel-unsupported) echo '当前内核没有可用的通话音频驱动：安装包不会启用服务，换内核需另行批准。' ;;
         at-port-conflict) echo '有别的程序占用基带 AT 端口：先停掉它，否则通话控制会失灵。' ;;
         port-*-in-use) echo "端口 $(printf '%s' "$1" | tr -cd '0-9') 已被别的程序占用：安装前需要换端口或停掉它。" ;;
         run-as-root) echo '不是 root 运行，端口占用情况不完整：请用 root 重跑。' ;;

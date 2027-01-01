@@ -11,10 +11,14 @@ fetch() {
 			"https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_generic/packages/$name" -o "$file"
 	fi
 	actual=$(shasum -a 256 "$file" | cut -d' ' -f1)
-	[ "$actual" = "$expected" ] || { echo "Dependency digest mismatch: $name" >&2; exit 1; }
+	[ "$actual" = "$expected" ] || { echo "Dependency digest mismatch: $name (expected $expected, got $actual). If OpenWrt rebuilt it, compare the contents before changing the pin." >&2; exit 1; }
 }
-fetch alsa-lib-1.2.11-r1.apk 8a64a215c6592301bd358243801fdc4526a616ab1fec88709fbdb681e6d159c8
-fetch alsa-utils-1.2.11-r1.apk 3c84a77d6edc3821b0737571a6b33f7693ba1881f35ac6e9619d053c150a3878
+# OpenWrt rebuilt both packages on 2026-12-18 under the same names and versions.
+# Compared on 2027-01-01: all 96 extracted files are identical, old and new.
+# Previous pins: alsa-lib   8a64a215c6592301bd358243801fdc4526a616ab1fec88709fbdb681e6d159c8
+#                alsa-utils 3c84a77d6edc3821b0737571a6b33f7693ba1881f35ac6e9619d053c150a3878
+fetch alsa-lib-1.2.11-r1.apk 6f010d644ee9ac5ae649329af31b057d204d7d0a4449c1b43df0442db04a8cdc
+fetch alsa-utils-1.2.11-r1.apk 2b2415575f2cc6b4b158244c47e069aea7d2c206cca02b68376f3dfb7bbd1bf1
 mkdir -p "$HERE/out/audio-deps"
 for name in mu300-audio-5.4.tar.gz SHA256SUMS; do
 	file="$HERE/out/audio-deps/$name"

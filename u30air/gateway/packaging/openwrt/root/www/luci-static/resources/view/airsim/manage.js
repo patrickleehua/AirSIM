@@ -14,7 +14,11 @@ var getUpdates = rpc.declare({object:'airsim', method:'updates', params:['previe
 var updateStatus = rpc.declare({object:'airsim', method:'updates_status', expect:{}, reject:true});
 var updatePolicy = rpc.declare({object:'airsim', method:'updates_policy', params:['config'], expect:{}, reject:true, nobatch:true});
 var installUpdate = rpc.declare({object:'airsim', method:'update_install', params:['tag'], expect:{}, reject:true, nobatch:true});
-var releasesURL = 'https://github.com/kai-wu-cortex/airsim-mu300/releases';
+// The original project is gone and its name could be registered by someone else,
+// so link only to the update source that root configured on this device.
+function releasesURL(source) {
+ return /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$/.test(source || '') ? 'https://github.com/'+source+'/releases' : '';
+}
 
 function validateSettings(s) {
  if (s.mode !== 'local' && s.mode !== 'cloud') return '请选择连接模式。';
@@ -59,8 +63,14 @@ return baseclass.extend({
   var updateInfo = data[2] || {}, updateKnown = !!updateInfo.ok, latest = '', confirmedTag = '';
   var jobResult = E('p', {'role':'status','aria-live':'polite','class':'as-copy'});
   var automatic = E('input', {type:'checkbox',id:'as-auto-update'});
-  automatic.checked = updateInfo.policy ? !!updateInfo.policy.automatic : true;
-  var updateLink = E('a', {href:releasesURL,target:'_blank',rel:'noopener noreferrer','class':'as-text-button'}, '打开项目 Release');
+  automatic.checked = !!(updateInfo.policy && updateInfo.policy.automatic);
+  var updateLink = E('a', {target:'_blank',rel:'noopener noreferrer','class':'as-text-button'}, '打开项目 Release');
+  function linkRelease(tag) {
+   var base = releasesURL(updateInfo.source);
+   updateLink.hidden = !base;
+   updateLink.href = base && tag ? base+'/tag/'+tag : base;
+  }
+  linkRelease('');
   var previews = E('input', {type:'checkbox',checked:true,id:'as-previews'}); previews.checked = true;
   if (updateInfo.policy) previews.checked = !!updateInfo.policy.previews;
   function message(text, error) { feedback.textContent = text; feedback.className = 'as-management-feedback' + (error ? ' is-error' : ''); }
@@ -119,7 +129,7 @@ return baseclass.extend({
   async function updates() {
    if (pending) return;
    pending = true; latest = ''; refresh(state); updateResult.textContent = '正在检查项目 GitHub Release…';
-   updateLink.href = releasesURL;
+   linkRelease('');
    try {
     var result = await getUpdates(!!previews.checked);
     if (!result.ok || result.error) throw Error(result.error || '检查失败');
@@ -132,10 +142,10 @@ return baseclass.extend({
    latest = result.status === 'available' && valid ? result.latest : '';
    var messages = {available:'发现新版本',current:'当前已是此频道最新版本',ahead:'当前构建领先于公开 Release',unknown_version:'当前开发版本无法自动比较',no_release:'此频道暂时没有可安装的发布版本'};
    updateResult.textContent = (messages[result.status] || '版本状态未知') + (valid ? ' · '+result.latest : '') + (result.prerelease ? '（开发预览）' : '') + (result.checked_at ? ' · 检查于 '+new Date(result.checked_at).toLocaleString() : '');
-   updateLink.href = valid ? releasesURL+'/tag/'+result.latest : releasesURL;
+   linkRelease(valid ? result.latest : '');
   }
   function showUpdateStatus(info) {
-   updateKnown = !!info.ok; updateInfo = info;
+   updateKnown = !!info.ok; updateInfo = info; linkRelease('');
    if (!updateKnown) { latest = ''; jobResult.textContent = '更新状态暂不可用，等待重新连接；不会自动重试安装。'; return; }
    if(info.policy){automatic.checked=!!info.policy.automatic;previews.checked=!!info.policy.previews;}
    var cache = info.cache || {};

@@ -30,6 +30,10 @@ call)
 		json_get_var config config
 		case "$2" in device_read) operation=device-read ;; *) operation=device-write ;; esac
 		printf '%s' "$config" | /usr/lib/airsim/airsim-mu300d --manage "$operation"
+		# The charging service is off until the user has saved a policy.
+		if [ "$2" = device_write ] && [ -f /etc/airsim-power.conf ] && ! /etc/init.d/u30-power-policy enabled; then
+			{ /etc/init.d/u30-power-policy enable; /etc/init.d/u30-power-policy start; } </dev/null >/dev/null 2>&1
+		fi
 		;;
 	heartbeat_send)
 		wget -q -T 12 --post-data='{}' -O - http://127.0.0.1:7581/cloud/heartbeat || printf '%s\n' '{"ok":false,"error":"心跳结果未确认，请检查服务并刷新客户端自检；不会自动重试"}'

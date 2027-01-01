@@ -8,7 +8,8 @@ OUT=${U30AIR_OUT:-${XDG_CACHE_HOME:-$HOME/.cache}/u30air}
 INPUTS=${U30AIR_INPUTS:-$GW}
 GO_IMAGE=golang@sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac
 NODE_IMAGE=node@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400
-ALL='plugin agent node python stage'
+OPENWRT_IMAGE=openwrt/rootfs@sha256:22f13387da208c0fb4150c41f3ec12e34cc5994a0717a49e50aa9f9ae6cb5e7b # aarch64_generic-25.12.6
+ALL='plugin agent node python stage lifecycle'
 case "${1:-}" in
  --help|-h) echo "Usage: test.sh [suite ...]   suites: $ALL (default: all). Run fetch-inputs.sh --tests first."; exit 0 ;;
 esac
@@ -64,11 +65,15 @@ SUITE
 
 run_suite() {
  case "$1" in
-  stage) docker run --rm --network none -v "$GW:/repo:ro" "$NODE_IMAGE" sh /repo/scripts/openwrt-audio-stage.test.sh && echo 'RESULT stage: pass' ;;
+  stage)
+   docker run --rm --network none -v "$GW:/repo:ro" "$NODE_IMAGE" sh /repo/scripts/openwrt-audio-stage.test.sh
+   echo 'RESULT stage: pass'; return ;;
+  lifecycle)
+   NODE_IMAGE=$NODE_IMAGE OPENWRT_IMAGE=$OPENWRT_IMAGE sh "$GW/scripts/lifecycle.test.sh" "$WORK"
+   echo 'RESULT lifecycle: pass (5 scenarios: full cycle, failed install, changed files, interruption, 6.18)'; return ;;
   node) image=$NODE_IMAGE ;;
   *) image=$GO_IMAGE ;;
  esac
- [ "$1" != stage ] || return 0
  docker run --rm --network none --cpus "${U30AIR_CPUS:-4}" --user "$(id -u):$(id -g)" -e HOME=/tmp/home -e GOCACHE=/gocache \
   -v "$GW:/src:ro" -v "$INPUTS:/inputs:ro" -v "$CACHE:/gocache" -v "$WORK/suite.sh:/suite.sh:ro" "$image" sh /suite.sh "$1"
 }

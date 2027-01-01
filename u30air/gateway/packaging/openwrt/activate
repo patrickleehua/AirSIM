@@ -1,0 +1,43 @@
+#!/bin/sh
+# Turn the installed package on, or leave every AirSIM service off.
+# apk ignores a failed pre-install/pre-upgrade script, so this runs the preflight
+# again before anything is enabled. Safe to repeat.
+set -eu
+export PATH="/usr/lib/airsim/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin:/opt/mu300/busybox-bin"
+off() {
+ for s in airsim-audio-setup airsim-update airsim-device-settings u30-power-policy airsim; do
+  [ -x "/etc/init.d/$s" ] || continue
+  /etc/init.d/$s disable >/dev/null 2>&1 || true
+  rm -f /etc/rc.d/K?"$s" # rc.common only removes two-digit stop links.
+  # Do not cut a live call during an upgrade; it just no longer starts at boot.
+  if [ "$s" = airsim ] && wget -q -T 2 -O - http://127.0.0.1:7581/status 2>/dev/null |
+   jsonfilter -e '@.audio.active' -e '@.call_active' 2>/dev/null | grep -q true; then continue; fi
+  /etc/init.d/$s stop >/dev/null 2>&1 || true
+ done
+ /usr/lib/airsim/dashboard-setup --remove || true
+ echo "AirSIM is installed but not active: $1. No AirSIM service starts at boot." >&2
+ echo 'Fix the reason shown above, then run: /usr/lib/airsim/activate' >&2
+ exit 1
+}
+rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*
+/usr/lib/airsim/audio-preflight || off 'the preflight failed'
+/usr/lib/airsim/audio-setup --install || off 'audio preparation failed'
+state=$(/usr/lib/airsim/audio-setup --status)
+case "$state" in ready|reboot_required) ;; *) off 'the audio state is unknown' ;; esac
+/usr/lib/airsim/dashboard-setup --install
+/etc/init.d/airsim-device-settings enable
+/etc/init.d/airsim-update enable
+/etc/init.d/airsim-update restart >/dev/null 2>&1
+# Charging stays untouched until the user saves a policy in LuCI.
+if [ -f /etc/airsim-power.conf ]; then
+ /etc/init.d/u30-power-policy enable
+ /etc/init.d/u30-power-policy restart
+else
+ /etc/init.d/u30-power-policy disable
+ /etc/init.d/u30-power-policy stop >/dev/null 2>&1
+fi
+/etc/init.d/rpcd restart
+if [ "$state" = ready ] && [ "$(uci -q get airsim.main.enabled)" = 1 ]; then
+ /etc/init.d/airsim start
+ /usr/lib/airsim/audio-setup --verify-service
+fi

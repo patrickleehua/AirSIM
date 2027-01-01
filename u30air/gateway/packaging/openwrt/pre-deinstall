@@ -1,36 +1,46 @@
 #!/bin/sh
+# Runs on removal only, not on upgrade. apk deletes the files even if this fails,
+# so report problems and always continue.
 if wget -q -T 2 -O - http://127.0.0.1:7581/status 2>/dev/null | jsonfilter -e '@.audio.active' 2>/dev/null | grep -q true; then
-	echo 'Finish the AirSIM call before uninstalling.' >&2
-	exit 1
+	echo 'AirSIM call audio is active and ends now.' >&2
 fi
 if [ -x /etc/init.d/u30-power-policy ]; then
+ policy=0
+ if /etc/init.d/u30-power-policy enabled && grep -qx 'AUTO=1' /etc/airsim-power.conf 2>/dev/null; then policy=1; fi
  /etc/init.d/u30-power-policy stop >/dev/null 2>&1
  /etc/init.d/u30-power-policy disable >/dev/null 2>&1
- # Withdraw on uninstall only on the guarded driver. Keep user preferences.
+ # Withdraw only what our own policy may have armed, on the guarded driver.
  charger=/sys/class/power_supply/bq2560x_charger/device
- if [ -e "$charger/u30air_auto" ] && [ -w "$charger/u30air_3a" ]; then
-  echo 0 > "$charger/u30air_3a" || exit 1
+ if [ "$policy" = 1 ] && [ -e "$charger/u30air_auto" ] && [ -w "$charger/u30air_3a" ]; then
+  echo 0 > "$charger/u30air_3a" || echo 'Could not withdraw automatic charging; unplug the charger once.' >&2
  fi
 fi
 if [ -x /usr/lib/airsim/dashboard-setup ]; then
  /usr/lib/airsim/dashboard-setup --remove
 fi
-if [ -x /etc/init.d/airsim ]; then
-	/etc/init.d/airsim stop >/dev/null 2>&1
-	/etc/init.d/airsim disable
-fi
-if [ -x /etc/init.d/airsim-update ]; then
-	/etc/init.d/airsim-update stop >/dev/null 2>&1
-	/etc/init.d/airsim-update disable >/dev/null 2>&1
-fi
-if [ -x /etc/init.d/airsim-device-settings ]; then
- /etc/init.d/airsim-device-settings disable >/dev/null 2>&1
-fi
-if [ -x /etc/init.d/airsim-audio-setup ]; then
- /etc/init.d/airsim-audio-setup disable >/dev/null 2>&1
-fi
+for s in airsim airsim-update airsim-device-settings airsim-audio-setup u30-power-policy; do
+ [ -x "/etc/init.d/$s" ] || continue
+ /etc/init.d/$s stop >/dev/null 2>&1
+ /etc/init.d/$s disable >/dev/null 2>&1
+ rm -f /etc/rc.d/K?"$s" # rc.common only removes two-digit stop links.
+done
 if [ -L /mnt/mu300-disk/extra/airsim/upstream-voice-startup ]; then
 	mv /mnt/mu300-disk/extra/airsim/upstream-voice-startup /etc/rc.d/S96mu300-voice
 	/etc/init.d/mu300-voice start
 fi
+if [ -x /usr/lib/airsim/audio-restore ]; then
+ if ! /usr/lib/airsim/audio-restore; then
+  echo 'The original audio files were not restored completely.' >&2
+  saved=/mnt/mu300-disk/extra/.airsim-audio-recovery-backup/audio-restore
+  [ ! -f "$saved" ] || echo "To finish or repeat it, run: sh $saved" >&2
+ fi
+fi
+for state in /mnt/mu300-disk/extra/.airsim-complete-install /mnt/mu300-disk/extra/.airsim-complete-install-6.18.67; do
+ [ -L "$state" ] || rm -rf "$state"
+done
+rm -f /tmp/airsim-start.log /tmp/airsim-stop.log /tmp/airsim-audio-setup.log /tmp/airsim-audio-reserve.log
+for kept in /mnt/mu300-disk/extra/airsim /etc/airsim-power.conf /lib/firmware/agdsp.bin; do
+ [ ! -e "$kept" ] || echo "Left on the device: $kept"
+done
+echo 'apk also keeps /etc/config/airsim if it was changed.'
 exit 0

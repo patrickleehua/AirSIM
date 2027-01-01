@@ -1,0 +1,112 @@
+#!/bin/sh
+# Undo stage-device.sh without its kernel, firmware and idle requirements: only
+# files and links are touched. A path is restored only while it still holds what
+# staging put there (or nothing); anything the user changed is kept and reported.
+# Exit 0: restored and backup removed. Exit 3: something was kept, so is the backup.
+set -eu
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin:/opt/mu300/busybox-bin"
+EXT=/mnt/mu300-disk/extra/airsim-audio
+SAVE=/mnt/mu300-disk/extra/.airsim-audio-recovery-backup
+STATE=/mnt/mu300-disk/extra/.airsim-complete-install
+BUNDLE=/usr/lib/airsim/deps/airsim-audio-0.1.0-r16.tar.gz
+VOICE=/run/airsim-voice-stopped
+kept=0
+say() { echo "AirSIM audio restore: $*"; }
+keep() { kept=1; say "kept $*"; }
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+mode() { ls -ldn "$1" | awk '{print $1, $3, $4}'; }
+same() {
+ if [ -L "$1" ] || [ -L "$2" ]; then [ -L "$1" ] && [ -L "$2" ] && [ "$(readlink "$1")" = "$(readlink "$2")" ]; return; fi
+ [ -f "$1" ] && [ -f "$2" ] && cmp -s "$1" "$2" && [ "$(mode "$1")" = "$(mode "$2")" ]
+}
+staged_file() {
+ [ -f "/$1" ] && [ ! -L "/$1" ] || return 1
+ grep -qxF "$(sha256sum "/$1" | cut -d' ' -f1)  ./$2" "$SAVE/manifest"
+}
+ours() {
+ case "$1" in
+  opt/mu300/bin/*|usr/bin/*) [ "$(readlink "/$1")" = "$EXT/bin/${1##*/}" ] ;;
+  etc/rc.d/S10airsim-audio-reserve) [ "$(readlink "/$1")" = ../init.d/airsim-audio-reserve ] ;;
+  etc/init.d/airsim-audio-reserve) staged_file "$1" integration/airsim-audio-reserve ;;
+  etc/airsim/prepare.local) staged_file "$1" integration/prepare ;;
+  etc/modprobe.d/mu300-audio.conf) staged_file "$1" etc/modprobe-mu300-audio.conf ;;
+  *) return 1 ;;
+ esac
+}
+restore_path() {
+ old=$SAVE/restore/$1
+ if exists "$old"; then
+  if exists "/$1"; then
+   ! same "$old" "/$1" || return 0
+   ours "$1" || { keep "/$1: changed after installation; the original is in $SAVE/previous.tar"; return 0; }
+  fi
+  mkdir -p "/${1%/*}"
+  rm -f "/$1.airsim-restore"
+  cp -a "$old" "/$1.airsim-restore" && mv -f "/$1.airsim-restore" "/$1" && same "$old" "/$1" ||
+   { keep "/$1: could not be restored; the original is in $SAVE/previous.tar"; return 0; }
+  case "$1" in etc/rc.d/S*mu300-voice) touch "$VOICE" ;; esac
+ elif exists "/$1"; then
+  # There was no original, so the backup is not needed for this path.
+  if ours "$1"; then rm -f "/$1"; else say "left /$1 in place: not installed by AirSIM"; fi
+ fi
+}
+remove_extension() {
+ [ -d "$EXT" ] && [ ! -L "$EXT" ] || return 0
+ # A copy that was cut short is ours; a finished one must still match its manifest.
+ if [ ! -e "$STATE/staging" ]; then
+  (cd "$EXT" && sha256sum -c "$SAVE/manifest" >/dev/null 2>&1) &&
+   [ "$(find "$EXT" ! -type d | wc -l)" -eq "$(($(wc -l < "$SAVE/manifest") + 1))" ] ||
+   { keep "$EXT: it contains changed or added files"; return 0; }
+ fi
+ mv "$EXT" "$SAVE/extension" && rm -rf "$SAVE/extension"
+}
+undo() {
+ if [ ! -e "$STATE/staged-boot" ] && [ ! -e "$STATE/staging" ] && [ ! -f "$SAVE/audio-restore" ]; then
+  [ ! -d "$EXT" ] || say "left $EXT in place: not installed by this package"
+  return 0
+ fi
+ [ ! -L "$SAVE" ] || { keep "$SAVE: unexpected link"; return 0; }
+ if [ -d "$SAVE" ] && [ ! -f "$SAVE/complete" ] && [ ! -d "$EXT" ]; then
+  rm -rf "$SAVE" # Staging changes nothing before its backup is complete.
+ elif [ -f "$SAVE/complete" ]; then
+  [ -s "$SAVE/manifest" ] || tar -xzOf "$BUNDLE" ./manifest > "$SAVE/manifest" || cp "$EXT/manifest" "$SAVE/manifest"
+  [ "$0" = "$SAVE/audio-restore" ] || cp "$0" "$SAVE/audio-restore"
+  [ ! -f "$STATE/created-dirs" ] || cp "$STATE/created-dirs" "$SAVE/"
+  rm -rf "$SAVE/restore" "$SAVE/extension"
+  mkdir "$SAVE/restore"
+  tar -xpf "$SAVE/previous.tar" -C "$SAVE/restore"
+  while IFS= read -r p <&3; do
+   case "$p" in
+    /*|*..*|'') keep "unexpected backup entry $p" ;;
+    etc/rc.d/S98airsim) ;; # This package's own service; never restored.
+    *) restore_path "$p" ;;
+   esac
+  done 3< "$SAVE/paths"
+  remove_extension
+  if [ -f "$SAVE/created-dirs" ]; then
+   while IFS= read -r d <&3; do rmdir "$d" 2>/dev/null || true; done 3< "$SAVE/created-dirs"
+  fi
+  sync
+  rm -rf "$SAVE/restore"
+  [ "$kept" = 1 ] || { rm -f "$SAVE/complete"; rm -rf "$SAVE"; }
+ elif [ -d "$EXT" ]; then
+  # Without a backup, removing the tools could leave the device with none.
+  for p in etc/rc.d/S10airsim-audio-reserve etc/init.d/airsim-audio-reserve; do rm -f "/$p"; done
+  keep "$EXT and the links to it: the backup of the original files is missing"
+ fi
+ rm -f "$STATE/staged-boot" "$STATE/staging" "$STATE/created-dirs"
+}
+main() {
+ undo
+ if [ -e "$VOICE" ]; then
+  rm -f "$VOICE"
+  if [ -x /etc/init.d/mu300-voice ]; then
+   /etc/init.d/mu300-voice start || say 'the device voice service did not start; restart the device'
+  fi
+ fi
+ if [ -d /sys/module/audio_reserve ]; then say 'audio modules stay loaded until the next restart'; fi
+ [ "$kept" = 1 ] || exit 0
+ [ ! -d "$SAVE" ] || say "backup kept in $SAVE; after reviewing it, run: sh $SAVE/audio-restore"
+ exit 3
+}
+main

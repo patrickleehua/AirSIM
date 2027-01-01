@@ -60,19 +60,26 @@ if ! mkdir "$STATE/lock" 2>/dev/null; then
  # A power loss must not leave an unremovable lock on the next boot.
  [ ! -L "$STATE/lock" ] || fail 'Refusing symlink lock'
  old_boot=$(cat "$STATE/lock/boot" 2>/dev/null || true)
- [ -n "$old_boot" ] && [ "$old_boot" != "$boot_id" ] || fail 'Setup is already running; inspect the previous setup before retrying'
- rm -f "$STATE/lock/boot"
+ old_pid=$(cat "$STATE/lock/pid" 2>/dev/null || true)
+ { [ -n "$old_boot" ] && [ "$old_boot" != "$boot_id" ]; } || { [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; } ||
+  fail 'Setup is already running; inspect the previous setup before retrying'
+ rm -f "$STATE/lock/boot" "$STATE/lock/pid"
  rmdir "$STATE/lock" && mkdir "$STATE/lock"
 fi
+printf '%s\n' "$$" > "$STATE/lock/pid"
 printf '%s\n' "$boot_id" > "$STATE/lock/boot"
 cleanup() {
  rc=$?
  [ -z "${work:-}" ] || rm -rf "$work"
  if [ "$rc" != 0 ]; then state failed; fi
- rm -f "$STATE/lock/boot"
+ rm -f "$STATE/lock/boot" "$STATE/lock/pid"
  rmdir "$STATE/lock"
 }
 trap cleanup EXIT
+# Our preparation stops the device's voice service; uninstall starts it again.
+note_voice() {
+ if [ -x /etc/init.d/mu300-voice ] && /etc/init.d/mu300-voice running >/dev/null 2>&1; then touch /run/airsim-voice-stopped; fi
+}
 ensure_firmware() {
   # The DSP firmware is proprietary. This package does not contain it and never
   # downloads it: keep the device's own file, or install one the owner supplies.
@@ -107,6 +114,11 @@ if [ "$is618" = 1 ]; then
  echo '6.18.67 DSP preparation passed. No kernel or boot selection was changed.'
  exit 0
 fi
+# Staging that failed or was cut short is undone before anything else runs.
+if [ -e "$STATE/staging" ] || { [ -f "$STATE/staged-boot" ] && [ ! -d "$EXT" ]; }; then
+ /usr/lib/airsim/audio-restore || fail 'Interrupted staging could not be undone completely'
+ [ "$mode" = --install ] || fail 'Interrupted staging was undone. Run: /usr/lib/airsim/activate'
+fi
 if [ "$mode" = --install ]; then
  [ "$(sha256sum "$BUNDLE" | cut -d' ' -f1)" = "$BUNDLE_SHA" ] || fail 'Bundled audio digest mismatch'
  work=$(mktemp -d /tmp/airsim-audio-setup.XXXXXX)
@@ -128,9 +140,14 @@ if [ "$mode" = --install ]; then
   ensure_firmware
   "$work/integration/stage-device.sh" --check "$work"
   state staging
+  for d in /opt/mu300/bin /etc/airsim /etc/modprobe.d; do [ -d "$d" ] || echo "$d"; done > "$STATE/created-dirs"
+  touch "$STATE/staging"
   printf '%s\n' "$boot_id" > "$STATE/staged-boot"
   /etc/init.d/airsim-audio-setup enable
+  note_voice
   "$work/integration/stage-device.sh" --stage "$work"
+  sync
+  rm -f "$STATE/staging"
   state reboot_required
   echo 'Audio installed. Restart into OpenWrt once; setup will resume automatically. Not ready for calls yet.'
   exit 0
@@ -138,6 +155,7 @@ if [ "$mode" = --install ]; then
 fi
 if [ -f "$STATE/staged-boot" ] && [ "$(cat "$STATE/staged-boot")" = "$boot_id" ]; then
  state reboot_required
+ /etc/init.d/airsim-audio-setup enable
  echo 'Restart into OpenWrt once to activate the matching audio modules.'
  exit 0
 fi
@@ -145,6 +163,7 @@ fi
 [ "$(cat /sys/module/audio_reserve/parameters/missing 2>/dev/null)" = 0 ] || fail 'Audio memory reservation incomplete'
 [ "$(cat /sys/module/audio_reserve/parameters/ranges 2>/dev/null)" = '0xaf700000,0x300000;0xafa00000,0x600000' ] || fail 'Audio memory reservation ranges differ'
 state preparing
+note_voice
 /etc/airsim/prepare.local
 state ready
 /etc/init.d/airsim enable

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -24,6 +25,32 @@ import (
 
 const updateKeySHA = "0ce703e76ea4b702194c54b90534d7127874bb38ecda17f7ed6b1add2d2cf1de"
 const updateInterval = 6 * time.Hour
+
+// The original project is gone and its name could be registered by someone else,
+// so no update source is built in. Root may set one in update-source.json:
+// {"repository":"owner/name"}. Packages must still carry the pinned signing key.
+var errNoUpdateSource = errors.New("未配置更新来源，无法检查或安装更新")
+var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_-][A-Za-z0-9._-]{0,99}$`)
+
+func updateRepository(data string) (string, error) {
+	var source struct {
+		Repository string `json:"repository"`
+	}
+	e := updateRead(data, "update-source.json", &source)
+	if errors.Is(e, os.ErrNotExist) {
+		return "", errNoUpdateSource
+	}
+	if e != nil || !repositoryPattern.MatchString(source.Repository) {
+		return "", errors.New("更新来源配置无效")
+	}
+	return source.Repository, nil
+}
+func releasePage(repository string) string {
+	if repository == "" {
+		return ""
+	}
+	return "https://github.com/" + repository + "/releases"
+}
 
 type updatePolicy struct {
 	Automatic bool `json:"automatic"`
@@ -75,7 +102,7 @@ func updateWrite(data, name string, value any) error {
 	return os.Rename(f.Name(), filepath.Join(data, name))
 }
 func updatePolicyRead(data string) (updatePolicy, error) {
-	p := updatePolicy{Automatic: true, Previews: true}
+	p := updatePolicy{Automatic: false, Previews: true}
 	e := updateRead(data, "update-policy.json", &p)
 	if errors.Is(e, os.ErrNotExist) {
 		e = nil
@@ -97,6 +124,10 @@ func updateFileLock(data, name string) (*os.File, error) {
 	return f, nil
 }
 func checkUpdatesCached(ctx context.Context, data string, previews, force bool) (map[string]any, error) {
+	repository, e := updateRepository(data)
+	if e != nil {
+		return nil, e
+	}
 	lock, e := updateFileLock(data, "update-check.lock")
 	if e != nil {
 		return nil, e
@@ -106,7 +137,7 @@ func checkUpdatesCached(ctx context.Context, data string, previews, force bool) 
 	if !force && updateRead(data, "update-cache.json", &cache) == nil && cache.Previews == previews && time.Since(cache.CheckedAt) >= 0 && time.Since(cache.CheckedAt) < updateInterval {
 		return cache.Result, nil
 	}
-	r, e := checkUpdates(ctx, previews)
+	r, e := checkUpdates(ctx, repository, previews)
 	cache = updateCache{CheckedAt: time.Now().UTC(), Previews: previews, Result: r}
 	if e != nil {
 		cache.Error = e.Error()
@@ -138,6 +169,10 @@ func updateStatus(data string) map[string]any {
 	}
 	var cache updateCache
 	_ = updateRead(data, "update-cache.json", &cache)
+	repository, e := updateRepository(data)
+	if e != nil {
+		cache = updateCache{Previews: p.Previews, Error: e.Error()}
+	}
 	if cache.Result != nil {
 		cache.Result["current"] = version
 		if latest, ok := cache.Result["latest"].(string); ok {
@@ -162,7 +197,7 @@ func updateStatus(data string) map[string]any {
 		j.Phase = "interrupted"
 		j.Message = "上次更新中断，请检查已安装版本；不会自动重试"
 	}
-	return map[string]any{"ok": true, "policy": p, "cache": cache, "job": j, "busy": busy, "current": version}
+	return map[string]any{"ok": true, "policy": p, "cache": cache, "job": j, "busy": busy, "current": version, "source": repository}
 }
 func runUpdateCommand(ctx context.Context, name string, args ...string) ([]byte, error) {
 	c := exec.CommandContext(ctx, name, args...)
@@ -467,6 +502,9 @@ func beginUpdate(data, tag string) (map[string]any, error) {
 	if _, ok := versionParts(tag); !ok || !newer(tag, version) {
 		return nil, errors.New("仅允许安装明确的新版本，不能重复安装或降级")
 	}
+	if _, e := updateRepository(data); e != nil {
+		return nil, e
+	}
 	lock, e := updateFileLock(data, "update-install.lock")
 	if e != nil {
 		return nil, e
@@ -556,7 +594,11 @@ func installUpdate(data, tag string) error {
 		if e != nil {
 			return e
 		}
-		r, e := checkUpdates(ctx, p.Previews)
+		repository, e := updateRepository(data)
+		if e != nil {
+			return e
+		}
+		r, e := checkUpdates(ctx, repository, p.Previews)
 		if e != nil {
 			return e
 		}
@@ -565,7 +607,7 @@ func installUpdate(data, tag string) error {
 		}
 		set("downloading", "正在下载安装包；电话服务保持关闭")
 		name := "luci-app-airsim-" + strings.TrimPrefix(tag, "v") + ".apk"
-		base := releasePage + "/download/v" + strings.TrimPrefix(tag, "v") + "/"
+		base := releasePage(repository) + "/download/v" + strings.TrimPrefix(tag, "v") + "/"
 		for _, f := range []struct {
 			name  string
 			limit int64

@@ -242,9 +242,6 @@ func diagnosticReport(s map[string]any, settings managementSettings) map[string]
 	}
 }
 
-const releasePage = "https://github.com/kai-wu-cortex/airsim-mu300/releases"
-const releasesAPI = "https://api.github.com/repos/kai-wu-cortex/airsim-mu300/releases?per_page=30"
-
 var releasePattern = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)-r(\d+)$`)
 
 func versionParts(v string) ([]int, bool) {
@@ -307,7 +304,7 @@ func selectRelease(releases []githubRelease, current string, previews bool) map[
 		}
 	}
 	if selected == nil {
-		return map[string]any{"ok": true, "status": "no_release", "message": "此频道最近 30 个 Release 中没有匹配的安装包", "url": releasePage}
+		return map[string]any{"ok": true, "status": "no_release", "message": "此频道最近 30 个 Release 中没有匹配的安装包"}
 	}
 	_, comparable := versionParts(current)
 	status := "current"
@@ -318,13 +315,13 @@ func selectRelease(releases []githubRelease, current string, previews bool) map[
 	} else if newer(current, selected.Tag) {
 		status = "ahead"
 	}
-	return map[string]any{"ok": true, "status": status, "current": current, "latest": selected.Tag, "prerelease": selected.Prerelease, "url": releasePage + "/tag/" + selected.Tag, "checked_at": time.Now().UTC().Format(time.RFC3339)}
+	return map[string]any{"ok": true, "status": status, "current": current, "latest": selected.Tag, "prerelease": selected.Prerelease, "checked_at": time.Now().UTC().Format(time.RFC3339)}
 }
 
-func checkUpdates(ctx context.Context, previews bool) (map[string]any, error) {
+func checkUpdates(ctx context.Context, repository string, previews bool) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", releasesAPI, nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/repos/"+repository+"/releases?per_page=30", nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "AirSIM-MU300-update-check")
 	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -344,7 +341,12 @@ func checkUpdates(ctx context.Context, previews bool) (map[string]any, error) {
 	if json.Unmarshal(b, &releases) != nil {
 		return nil, errors.New("版本信息格式无效")
 	}
-	return selectRelease(releases, version, previews), nil
+	result := selectRelease(releases, version, previews)
+	result["url"] = releasePage(repository)
+	if latest, ok := result["latest"].(string); ok {
+		result["url"] = releasePage(repository) + "/tag/" + latest
+	}
+	return result, nil
 }
 
 func managementCommand(action, data string) any {
@@ -367,7 +369,8 @@ func managementCommand(action, data string) any {
 	}
 	switch action {
 	case "get":
-		return map[string]any{"ok": true, "settings": s, "version": version, "release_url": releasePage}
+		repository, _ := updateRepository(data)
+		return map[string]any{"ok": true, "settings": s, "version": version, "release_url": releasePage(repository)}
 	case "save":
 		s, e = decodeSettings(os.Stdin)
 		if e == nil {

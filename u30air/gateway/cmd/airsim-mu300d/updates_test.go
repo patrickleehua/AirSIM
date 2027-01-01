@@ -164,7 +164,7 @@ func TestUpdateChecksumAndSignedIdentity(t *testing.T) {
 func TestUpdatePersistenceInterruptedJobAndCache(t *testing.T) {
 	dir := t.TempDir()
 	p, e := updatePolicyRead(dir)
-	if e != nil || !p.Automatic || !p.Previews {
+	if e != nil || p.Automatic || !p.Previews {
 		t.Fatal("default check policy", e)
 	}
 	if e = updateWrite(dir, "update-policy.json", updatePolicy{}); e != nil {
@@ -190,10 +190,37 @@ func TestUpdatePersistenceInterruptedJobAndCache(t *testing.T) {
 	if updateStatus(dir)["job"].(updateJob).Phase != "interrupted" {
 		t.Fatal("stale job shown as still installing")
 	}
+	_ = updateWrite(dir, "update-source.json", map[string]string{"repository": "owner/name"})
 	_ = updateWrite(dir, "update-cache.json", updateCache{CheckedAt: time.Now(), Previews: true, Result: map[string]any{"status": "current", "latest": "v0.1.0-r15"}})
 	r, e := checkUpdatesCached(context.Background(), dir, true, false)
 	if e != nil || r["latest"] != "v0.1.0-r15" {
 		t.Fatal("fresh cache not used", e)
+	}
+}
+func TestUpdateNeedsConfiguredSource(t *testing.T) {
+	dir := t.TempDir()
+	// A cached answer from an older build must not survive either.
+	_ = updateWrite(dir, "update-cache.json", updateCache{CheckedAt: time.Now(), Previews: true, Result: map[string]any{"status": "available", "latest": "v9.0.0-r1"}})
+	for _, force := range []bool{false, true} {
+		if r, e := checkUpdatesCached(context.Background(), dir, true, force); r != nil || !errors.Is(e, errNoUpdateSource) {
+			t.Fatal("checked without a source", r, e)
+		}
+	}
+	if r := managementCommand("updates", dir).(map[string]any); r["error"] != errNoUpdateSource.Error() {
+		t.Fatal(r)
+	}
+	s := updateStatus(dir)
+	if c := s["cache"].(updateCache); s["ok"] != true || c.Result != nil || c.Error != errNoUpdateSource.Error() || !c.Previews {
+		t.Fatal(s)
+	}
+	if _, e := beginUpdate(dir, "v9.0.0-r1"); e == nil {
+		t.Fatal("update started without a source")
+	}
+	for name, valid := range map[string]bool{"owner/name": true, "owner/na.me_1": true, "": false, "owner": false, "owner/..": false, "owner/a/b": false, "owner/a?x": false, "https://github.com/o/n": false} {
+		_ = updateWrite(dir, "update-source.json", map[string]string{"repository": name})
+		if got, e := updateRepository(dir); (e == nil) != valid || valid && got != name {
+			t.Fatal(name, got, e)
+		}
 	}
 }
 func TestUpdateRejectsUnsafeTagWithoutSpawning(t *testing.T) {

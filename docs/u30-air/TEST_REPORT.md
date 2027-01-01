@@ -12,6 +12,7 @@
 | ARM64 构建可复现 | 两次全新构建哈希一致 | `simulated` | `u30air/scripts/build.sh --verify` |
 | iOS 协议对接 | 真实 iOS 协议源码经本机回环连接网关：配对、鉴权、来去电、DTMF、短信、双向 PCM 通过。基带和 DSP 为模拟 | `simulated` | `u30air/tests/protocol/run.sh` |
 | 设备检查脚本 | 21 个用例通过，确认不写入、不输出个人标识 | `simulated` | `u30air/tests/hardware/run.sh` |
+| 安装生命周期 | 真实 apk 与 procd、模拟硬件，5 个场景：完整安装到卸载、安装失败、用户改过文件、中途断电、6.18。自有清单以外的文件与网络、防火墙、Nikki 配置无变化 | `simulated` | `u30air/scripts/test.sh lifecycle` |
 | 5.4 音频驱动与内核 | 978 处符号校验值与 mu300-linux v2026.12.21.1 一致 | `simulated` | 见 [COMPATIBILITY.md](COMPATIBILITY.md) |
 
 已知缺口：两分钟内重复发送相同短信时，网关返回“已发送”但不会提交，等待维护者决定。
@@ -31,7 +32,7 @@
 | 运行 `doctor.sh` | 只读，无影响 |
 | 安装 APK | 写入系统，增加服务和 LuCI 页面 |
 | 提供并写入 `agdsp.bin` | 写入 `/lib/firmware` |
-| 安装音频扩展并重启 | 断网数分钟，原厂语音服务停用 |
+| 安装音频扩展并重启 | 断网数分钟，原厂语音服务停用；卸载时恢复 |
 | 更换内核 | 写入启动分区。**仅在内核不匹配时才需要，单独批准** |
 | 每一批通话和短信 | 可能产生费用 |
 

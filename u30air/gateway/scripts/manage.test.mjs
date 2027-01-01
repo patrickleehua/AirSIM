@@ -35,10 +35,18 @@ test('failed save does not show success or reset fields',async()=>{
 });
 test('manual update check includes chosen channel, never follows remote arbitrary link',async()=>{
  const t=setup();assert.equal(t.requests.length,0);
+ t.updates({ok:true,policy:{automatic:true,previews:true},cache:{},job:{phase:'idle'},busy:false,source:'owner/name'});await t.poll();
  t.reply({ok:true,status:'available',latest:'v0.1.0-r14',prerelease:true,url:'https://untrusted.example'});
  await t.button('检查更新').attrs.click();assert.deepEqual(t.requests,[{method:'updates',args:[true]}]);
- assert.ok(t.nodes.some(n=>n.href==='https://github.com/kai-wu-cortex/airsim-mu300/releases/tag/v0.1.0-r14'));
+ assert.ok(t.nodes.some(n=>n.href==='https://github.com/owner/name/releases/tag/v0.1.0-r14'&&!n.hidden));
  t.nodes.find(n=>n.attrs.id==='as-previews').checked=false;t.reply({error:'offline'});await t.button('检查更新').attrs.click();assert.equal(t.requests[1].args[0],false);assert.ok(t.nodes.some(n=>n.textContent==='offline'));
+});
+test('without a valid configured source no release link is offered',async()=>{
+ for(const source of [undefined,'','owner','owner/a?x','https://evil.example/a']){
+  const t=setup();t.updates({ok:true,policy:{automatic:false,previews:true},cache:{},job:{phase:'idle'},busy:false,source});await t.poll();
+  t.reply({ok:true,status:'available',latest:'v9.0.0-r1'});await t.button('检查更新').attrs.click();
+  const link=t.nodes.find(n=>n.tag==='a'&&n.textContent==='打开项目 Release');assert.equal(link.hidden,true);assert.equal(link.href,'');
+ }
 });
 test('diagnostics downloads only on click; no call or SMS requests',async()=>{
  const t=setup();t.reply({ok:true,report:{schema:1,mode:'local'}});await t.button('导出脱敏诊断').attrs.click();

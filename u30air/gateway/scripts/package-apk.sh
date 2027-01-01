@@ -45,8 +45,8 @@ if [ "${AIRSIM_COMPLETE_INSTALL:-1}" = 1 ]; then
  # DSP firmware is proprietary: audio-setup uses the device's or owner's file.
  mkdir -p "$STAGE/usr/share/doc/airsim"
  cp "$HERE/docs/DSP_FIRMWARE_PROVENANCE.md" "$STAGE/usr/share/doc/airsim/"
- cp "$HERE/packaging/openwrt/audio-preflight" "$HERE/packaging/openwrt/audio-setup" "$STAGE/usr/lib/airsim/"
- chmod 755 "$STAGE/usr/lib/airsim/audio-preflight" "$STAGE/usr/lib/airsim/audio-setup" "$STAGE/etc/init.d/airsim-audio-setup"
+ for name in audio-preflight audio-setup audio-restore activate; do cp "$HERE/packaging/openwrt/$name" "$STAGE/usr/lib/airsim/"; done
+ chmod 755 "$STAGE/usr/lib/airsim/audio-"* "$STAGE/usr/lib/airsim/activate" "$STAGE/etc/init.d/airsim-audio-setup"
  cp "$HERE/packaging/openwrt/audio-preflight" "$STAGE.pre-upgrade"
  cat "$HERE/packaging/openwrt/pre-upgrade" >> "$STAGE.pre-upgrade"
  POST_INSTALL=/work/packaging/openwrt/post-install-complete
@@ -107,6 +107,7 @@ docker run --rm -v "$HERE:/work" -v "$KEY:/signing/key.pem:ro" "$APK_IMAGE" apk 
  --script "post-upgrade:$POST_INSTALL" \
  --script "pre-upgrade:$PRE_UPGRADE" \
  --script pre-deinstall:/work/packaging/openwrt/pre-deinstall \
+ --script post-deinstall:/work/packaging/openwrt/post-deinstall \
  --files "/work/out/${STAGE##*/}" --output "/work/$PACKAGE_OUT/luci-app-airsim-$VERSION.apk"
 (cd "$PACKAGE_DIR"; shasum -a 256 "luci-app-airsim-$VERSION.apk" airsim-dev.pem > SHA256SUMS)
 printf 'Package: %s\n' "$PACKAGE_DIR/luci-app-airsim-$VERSION.apk"

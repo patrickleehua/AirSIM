@@ -22,7 +22,10 @@ dsp=$base/bin/mu300-audio-dsp
 if [ -d /sys/module/audio_mem ] && [ ! -f /run/airsim-618-reserved ]; then
  fail 'Audio drivers from another owner are already loaded'
 fi
-if [ -x /etc/init.d/mu300-voice ]; then /etc/init.d/mu300-voice stop; fi
+if [ -x /etc/init.d/mu300-voice ]; then
+ if /etc/init.d/mu300-voice running >/dev/null 2>&1; then touch /run/airsim-voice-stopped; fi
+ /etc/init.d/mu300-voice stop
+fi
 "$dsp" reserve
 [ "$(cat /sys/module/audio_reserve/parameters/missing)" = 0 ] &&
  [ "$(cat /sys/module/audio_reserve/parameters/ranges)" = '0xaf700000,0x300000;0xafa00000,0x600000' ] ||
