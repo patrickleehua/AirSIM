@@ -105,6 +105,7 @@ Git 内的 `airsim-agent-base.tar.gz` 与 AirSIM 提交 `cc2ade3` 的导出内�
 | mu300-audio 脚本与工具 | MIT，dikeckaan | 可，保留版权与许可声明 |
 | mu300-linux | MIT，`kernel/patches/*.patch` 为 GPL-2.0 | 可，按文件区分。整包系统镜像另含多种组件，未审 |
 | ZTE 5.4 内核源码 | GPL-2.0，树内另有触屏等固件 `.bin` | 源码以地址和哈希引用即可，本 Fork 不应提交整包 |
+| `u30air/tests/hardware/fixtures/` 的两份内核编译配置 | GPL-2.0，取自 mu300-linux 发布的内核 | 可，仅作检查脚本的测试输入 |
 | alsa-lib、alsa-utils | LGPL-2.1-or-later、GPL-2.0-or-later | 可，须提供源码与构建配方 |
 | 网关 Go 依赖（8 个） | backoff、zeroconf 为 MIT，miekg/dns 与 golang.org/x/* 为 BSD 类 | 可，保留声明 |
 | Agent Go 依赖 `damonto/euicc-go` v1.1.2 | MIT | 可，保留声明 |
