@@ -195,6 +195,9 @@ case_installed() {
     printf 'P:luci-app-airsim\nV:0.1.0-r31\n' >> "$r/lib/apk/db/installed"
     doctor; want airsim_package=0.1.0-r31 airsim_version=0.1.0-r31 airsim_enabled=yes airsim_running=yes tcp_8580=airsim-mu300d \
         tcp_8582=airsim-mu300d pcm_in_use=yes verdict=action-needed todo=pcm-in-use; }
+case_clock_ok() { export DOCTOR_NOW=$(date +%s); doctor; want verdict=ready-for-call-test todo=none; }
+case_clock_slow() { export DOCTOR_NOW=$(($(date +%s) + 7200)); doctor; want verdict=action-needed todo=clock-skew; }
+case_clock_garbage() { export DOCTOR_NOW='1; echo 13800138000'; doctor; want clock_offset_seconds=not-compared todo=none; }
 case_not_u30() { put "$r/run/mu300/device" f50; doctor; want device=f50 verdict=stop blockers=not-u30air; }
 case_not_root() { export FAKE_UID=1000; listen "$r" 2184 9001; doctor; want at_owner=unknown-not-root tcp_8580=unknown blockers=none todo=run-as-root; }
 case_hostile() {   # identifiers inside the very fields that are reported

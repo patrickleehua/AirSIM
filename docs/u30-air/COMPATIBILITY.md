@@ -102,7 +102,7 @@ mu300-linux 的所有发布版只提供 5.4、6.18、7.2 和 7.3 内核，没有
 在电脑的仓库根目录执行。U30 Air 的默认地址是 `192.168.78.1`，改过的话请替换：
 
 ```sh
-ssh root@192.168.78.1 'sh -s' < u30air/scripts/doctor.sh
+ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < u30air/scripts/doctor.sh
 ```
 
 脚本不在路由器上留文件，不发 AT 指令，不打开声卡，不改任何设置。输出不含号码、设备标识、网络地址、Wi-Fi 名称或 Nikki 配置。
@@ -134,6 +134,7 @@ ssh root@192.168.78.1 'sh -s' < u30air/scripts/doctor.sh
 | `dsp-profiles-missing` | 从你自己的 U30 Air 安卓系统取 XML 并转换 | 读取安卓分区并写入 `/lib/firmware` |
 | `sound-card-missing` | 前几项完成后启动音频准备程序 | 启动 DSP |
 | `pcm-in-use` | 等通话结束再安装或升级 | — |
+| `clock-skew` | 先让路由器校时再配对。两端相差超过 30 秒时所有请求都会被拒绝 | 修改系统时间或 NTP 设置 |
 | `at-broker-not-running`、`tools-missing`、`mu300-disk-not-mounted`、`low-space`、`tcp-table-unreadable`、`run-as-root` | 先修复基础环境再重跑 | 视修复内容而定 |
 
 ### 内核不匹配时的三条路

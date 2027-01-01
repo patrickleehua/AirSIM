@@ -2,7 +2,8 @@
 # AirSIM U30 Air doctor: a strictly read-only report of what this router has for the call gateway.
 #
 # Run it over SSH without leaving a file on the router (from the repository root on the computer):
-#   ssh root@192.168.78.1 'sh -s' < u30air/scripts/doctor.sh
+#   ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < u30air/scripts/doctor.sh
+# DOCTOR_NOW is the computer's clock: pairing and every signed request fail when the two clocks are over 30 s apart.
 #
 # What it does not do: send AT commands, open a PCM device, load a module, write anywhere (no temporary files
 # either), start or stop a service, or use the network. It does not run mu300-at, mu300-audio-dsp, amixer, aplay,
@@ -158,6 +159,13 @@ system() {
     kv openwrt_target "$(word "$_tgt" armsr/armv8)"
     kv openwrt_arch "$(pick "$_arch" 'aarch64_(generic|cortex-a[0-9]{2})')"
     kv mu300_image "$(pick "$(first "$R/etc/mu300/image-version")" 'v?20[0-9]{2}\.[0-9]{2}\.[0-9]{2}(\.[0-9]{1,2})?|dev')"
+    _off=not-compared
+    _now=$(date +%s 2>/dev/null)
+    if like "${DOCTOR_NOW:-}" '[1-9][0-9]{9}' && like "$_now" '[0-9]{1,10}'; then
+        _off=$((_now - DOCTOR_NOW))
+        if [ "$_off" -gt 20 ] || [ "$_off" -lt -20 ]; then todo clock-skew; fi
+    fi
+    kv clock_offset_seconds "$_off"
     case $DEVICE in u30air) ;; *) stop not-u30air ;; esac
     [ "$MACHINE" = aarch64 ] || stop not-aarch64
     [ "$OPENWRT" != none ] || stop not-openwrt
@@ -494,6 +502,7 @@ explain() {
         tcp-table-unreadable) echo '读不到端口表，端口占用未知。' ;;
         tools-missing) echo '缺少安装器需要的命令，见 tools_missing。' ;;
         mu300-disk-not-mounted) echo '/mnt/mu300-disk 没有挂载：音频扩展没有地方放。' ;;
+        clock-skew) echo '路由器时间与电脑相差超过 20 秒：先校时，否则配对和之后的请求会被拒绝。' ;;
         low-space) echo '剩余空间不足 64 MB。' ;;
         audio-modules-missing) echo '内核匹配，但还没有装匹配的音频驱动。' ;;
         dsp-memory-not-reserved) echo '音频驱动已在，但 DSP 内存没有预留完整：需要重启一次。' ;;
