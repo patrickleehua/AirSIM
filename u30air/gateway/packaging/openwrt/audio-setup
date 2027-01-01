@@ -12,8 +12,6 @@ EXT=/mnt/mu300-disk/extra/airsim-audio
 BUNDLE=/usr/lib/airsim/deps/airsim-audio-0.1.0-r16.tar.gz
 BUNDLE_SHA=5af9b2dd888905b453b61273668736c24e1dd67b821d5fdb5a59c807a0134af3
 FW=/lib/firmware/agdsp.bin
-FW_URL=https://github.com/dikeckaan/mu300-audio-firmware/releases/download/v1.0/agdsp.bin
-FW_BACKUP=/usr/lib/airsim/deps/agdsp.bin
 FW_SHA=378ceea78dbf013e10625e71efd6fab487d727e371884ae8daf078da2828b937
 fail() { echo "AirSIM audio setup: $*" >&2; exit 1; }
 state() {
@@ -38,7 +36,14 @@ case ${1:---status} in
   done
   fail 'Installed service did not become ready; check AirSIM startup logs' ;;
  --install|--resume) mode=$1 ;;
- *) fail 'Usage: audio-setup --install | --resume | --status' ;;
+ *) fail 'Usage: audio-setup --install [--firmware FILE] | --resume | --status' ;;
+esac
+FW_SUPPLIED=
+case $# in
+ 1) ;;
+ 3) [ "$mode" = --install ] && [ "$2" = --firmware ] && [ -n "$3" ] || fail 'Usage: audio-setup --install --firmware FILE'
+    FW_SUPPLIED=$3 ;;
+ *) fail 'Usage: audio-setup --install [--firmware FILE]' ;;
 esac
 # A 5.4 pending reboot must never initialize a different kernel.
 if [ "$is618" = 1 ] && [ "$mode" = --resume ]; then exit 0; fi
@@ -69,32 +74,26 @@ cleanup() {
 }
 trap cleanup EXIT
 ensure_firmware() {
-  # Preserve existing firmware. The candidate carries a verified copy from the
-  # pinned upstream repository, never a firmware file extracted from a device.
-  if [ ! -s "$FW" ]; then
-   [ ! -e "$FW" ] && [ ! -L "$FW" ] || fail 'Existing empty/linked firmware needs review'
-   state downloading_firmware
-   fw_source=upstream
-   if timeout 25 wget -T 20 -O "$work/agdsp.bin" "$FW_URL" &&
-      [ "$(sha256sum "$work/agdsp.bin" | cut -d' ' -f1)" = "$FW_SHA" ]; then
-    :
-   else
-    [ -f "$FW_BACKUP" ] && [ ! -L "$FW_BACKUP" ] &&
-     [ "$(sha256sum "$FW_BACKUP" | cut -d' ' -f1)" = "$FW_SHA" ] ||
-     fail 'Upstream firmware unavailable or invalid, and local backup failed verification; no audio staged'
-    cp "$FW_BACKUP" "$work/agdsp.bin"
-    fw_source=bundled_backup
-    echo 'Using the verified local firmware backup.'
-   fi
-   [ "$(sha256sum "$work/agdsp.bin" | cut -d' ' -f1)" = "$FW_SHA" ] || fail 'Firmware digest mismatch; no audio staged'
-   mkdir -p /lib/firmware
-   fw_tmp=$(mktemp /lib/firmware/.airsim-firmware.XXXXXX)
-   cp "$work/agdsp.bin" "$fw_tmp"
-   chmod 644 "$fw_tmp"
-   mv "$fw_tmp" "$FW"
-   printf '%s\n' "$FW_SHA" > "$STATE/downloaded-firmware.sha256"
-   printf '%s\n' "$fw_source" > "$STATE/firmware-source"
+  # The DSP firmware is proprietary. This package does not contain it and never
+  # downloads it: keep the device's own file, or install one the owner supplies.
+  if [ -s "$FW" ]; then
+   [ -z "$FW_SUPPLIED" ] || echo "Keeping the existing $FW; the supplied file was not used."
+   return 0
   fi
+  [ ! -e "$FW" ] && [ ! -L "$FW" ] || fail 'Existing empty/linked firmware needs review'
+  [ -n "$FW_SUPPLIED" ] ||
+   fail "DSP firmware $FW is missing and is not part of this package. Supply your own copy, then run: /usr/lib/airsim/audio-setup --install --firmware /path/to/agdsp.bin"
+  [ -f "$FW_SUPPLIED" ] && [ ! -L "$FW_SUPPLIED" ] && [ -s "$FW_SUPPLIED" ] || fail 'Supplied firmware must be a regular, non-empty file'
+  cp "$FW_SUPPLIED" "$work/agdsp.bin"
+  fw_actual=$(sha256sum "$work/agdsp.bin" | cut -d' ' -f1)
+  [ "$fw_actual" = "$FW_SHA" ] || fail "Supplied firmware digest mismatch (expected $FW_SHA, got $fw_actual); no audio staged"
+  mkdir -p /lib/firmware
+  fw_tmp=$(mktemp /lib/firmware/.airsim-firmware.XXXXXX)
+  cp "$work/agdsp.bin" "$fw_tmp"
+  chmod 644 "$fw_tmp"
+  mv "$fw_tmp" "$FW"
+  printf '%s\n' "$FW_SHA" > "$STATE/supplied-firmware.sha256"
+  printf '%s\n' owner_supplied > "$STATE/firmware-source"
 }
 if [ "$is618" = 1 ]; then
  # No 5.4 staging, vendor link replacement or boot writes on this profile.

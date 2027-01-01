@@ -13,3 +13,8 @@
 *.pcap
 __pycache__/
 *.pyc
+
+# Fetched by u30air/scripts/fetch-inputs.sh; see u30air/upstream/manifest.lock
+/contrib/airsim-mu300-6.18/dsp-image.xor.gz
+/third_party/audio-6.18.67.tar.gz
+.fetch-inputs.*/

@@ -5,8 +5,10 @@ VERSION=$(cat "$HERE/VERSION")
 PACKAGE_OUT=${AIRSIM_PACKAGE_OUT:-dist}
 case "$PACKAGE_OUT" in /*|*..*|*[!a-zA-Z0-9_./-]*|'') echo 'Invalid package output directory' >&2; exit 1 ;; esac
 PACKAGE_DIR=$HERE/$PACKAGE_OUT
+APK_IMAGE=${AIRSIM_APK_IMAGE:-node:22-alpine}
 LICENSES='PolyForm-Noncommercial-1.0.0 AND GPL-2.0-only AND GPL-2.0-or-later AND LGPL-2.1-or-later AND MIT AND BSD-3-Clause'
-sh "$HERE/scripts/build.sh"
+# A wrapper may supply binaries already built by the pinned toolchain.
+[ "${AIRSIM_PREBUILT:-0}" = 1 ] || sh "$HERE/scripts/build.sh"
 sh "$HERE/scripts/fetch-deps.sh"
 sh "$HERE/scripts/fetch-sources.sh"
 STAGE=$(mktemp -d "$HERE/out/package.XXXXXX")
@@ -18,7 +20,6 @@ POST_INSTALL=/work/packaging/openwrt/post-install
 PRE_UPGRADE=/work/packaging/openwrt/pre-upgrade
 PRE_INSTALL=
 if [ "${AIRSIM_COMPLETE_INSTALL:-1}" = 1 ]; then
- LICENSES="$LICENSES AND LicenseRef-Undocumented-DSP-Firmware"
  # Candidate only: the signed APK carries the exact already-audited bundle.
  # Never combine arbitrary modules with the complete-install profile.
  AUDIO_BUNDLE=${AIRSIM_AUDIO_BUNDLE:-$HERE/out/audio-deps/airsim-audio-0.1.0-r16.tar.gz}
@@ -41,10 +42,7 @@ if [ "${AIRSIM_COMPLETE_INSTALL:-1}" = 1 ]; then
  (cd "$DSP" && shasum -a 256 -c manifest >/dev/null)
  cp "$HERE/packaging/openwrt/prepare-618" "$STAGE/usr/lib/airsim/"
  chmod 755 "$STAGE/usr/lib/airsim/prepare-618" "$DSP"/bin/*
- # Offline recovery copy comes only from the fixed public upstream archive/cache.
- FIRMWARE=$(sh "$HERE/scripts/fetch-firmware.sh")
- cp "$FIRMWARE" "$STAGE/usr/lib/airsim/deps/agdsp.bin"
- [ "$(shasum -a 256 "$STAGE/usr/lib/airsim/deps/agdsp.bin" | cut -d' ' -f1)" = 378ceea78dbf013e10625e71efd6fab487d727e371884ae8daf078da2828b937 ] || { echo 'Bundled firmware digest mismatch' >&2; exit 1; }
+ # DSP firmware is proprietary: audio-setup uses the device's or owner's file.
  mkdir -p "$STAGE/usr/share/doc/airsim"
  cp "$HERE/docs/DSP_FIRMWARE_PROVENANCE.md" "$STAGE/usr/share/doc/airsim/"
  cp "$HERE/packaging/openwrt/audio-preflight" "$HERE/packaging/openwrt/audio-setup" "$STAGE/usr/lib/airsim/"
@@ -76,7 +74,7 @@ tar -xOf "$HERE/out/release-sources/alsa-utils-1.2.11.tar.bz2" alsa-utils-1.2.11
 # Recovery modules are a separate, explicitly installed and ABI-checked asset.
 # Official OpenWrt user-space packages are isolated below /usr/lib/airsim.
 # Do not install their generic 6.12 kernel dependencies on mu300-linux 5.4.
-docker run --rm -v "$HERE:/work" node:22-alpine sh -c '
+docker run --rm -v "$HERE:/work" "$APK_IMAGE" sh -c '
  set -eu
  dest="$1/usr/lib/airsim/alsa"
  apk extract --allow-untrusted --destination "$dest" /work/out/alsa-packages/alsa-lib-1.2.11-r1.apk /work/out/alsa-packages/alsa-utils-1.2.11-r1.apk
@@ -88,6 +86,7 @@ find "$STAGE" -type d -exec chmod 755 {} +
 chmod 755 "$STAGE/usr/lib/airsim/dashboard-setup"
 chmod 755 "$STAGE/etc/init.d/airsim" "$STAGE/usr/libexec/rpcd/airsim" "$STAGE/usr/lib/airsim/prepare" "$STAGE/usr/lib/airsim/bin/"* "$STAGE/usr/lib/airsim/airsim-"*
 chmod 755 "$STAGE/etc/init.d/airsim-update" "$STAGE/etc/init.d/airsim-device-settings" "$STAGE/etc/init.d/u30-power-policy"
+if [ -n "$(find "$STAGE" -name 'agdsp*' ! -name agdsp_access.ko)" ]; then echo 'Refusing to package DSP firmware' >&2; exit 1; fi
 KEY=${AIRSIM_PACKAGE_KEY:-$HERE/out/signing/airsim-dev.pem}
 mkdir -p "$(dirname "$KEY")"
 if [ ! -s "$KEY" ]; then
@@ -99,7 +98,7 @@ openssl pkey -in "$KEY" -pubout -out "$PACKAGE_DIR/airsim-dev.pem" 2>/dev/null
 # rather than trusting pre-existing directories in the destination.
 set --
 [ -z "$PRE_INSTALL" ] || set -- --script "pre-install:$PRE_INSTALL"
-docker run --rm -v "$HERE:/work" -v "$KEY:/signing/key.pem:ro" node:22-alpine apk mkpkg "$@" \
+docker run --rm -v "$HERE:/work" -v "$KEY:/signing/key.pem:ro" "$APK_IMAGE" apk mkpkg "$@" \
  --compat 3.0.0_pre3 --compression deflate:9 --xattrs=no --sign-key /signing/key.pem \
  --info name:luci-app-airsim --info "version:$VERSION" --info arch:aarch64_generic \
  --info 'description:AirSIM for MU300' --info "license:$LICENSES" \

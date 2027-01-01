@@ -24,15 +24,15 @@
   packaged under `/usr/share/doc/airsim/dependency-licenses/`; corresponding
   vendored source is in the release source bundle. They retain their licenses.
 
-R23 retains the fixed offline DSP firmware backup from the public
-`dikeckaan/mu300-audio-firmware` commit
-`8a3fbd2cd0556796d0ffef5be05b4c21a743f868`, not from a user's device.
+This U30 Air branch neither bundles nor downloads the DSP firmware `agdsp.bin`;
+the device's own file or one supplied by its owner is used. Known public copy:
+`dikeckaan/mu300-audio-firmware` commit `8a3fbd2cd0556796d0ffef5be05b4c21a743f868`,
 SHA-256: `378ceea78dbf013e10625e71efd6fab487d727e371884ae8daf078da2828b937`.
 Upstream provides no license declaration. All original rights remain reserved;
 the project's PolyForm/GPL/MIT licenses do not cover this separate binary.
 See `docs/DSP_FIRMWARE_PROVENANCE.md` (also installed beside this notice) for
-the source, fixed identity and unresolved license status. Both online and offline
-installation paths verify the same pinned hash; existing firmware is preserved.
+the source, fixed identity and unresolved license status. An owner-supplied file
+must match the pinned hash; existing firmware is preserved.
 The local signing key is a development key, not an established public feed key.
 Release distribution must include required licence texts, corresponding GPL
 source/build information, and the upstream AirSIM distribution notices.

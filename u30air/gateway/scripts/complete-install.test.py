@@ -35,9 +35,7 @@ class Setup(unittest.TestCase):
         self.write('/mock/wget', '''#!/bin/sh
 case "$*" in *127.0.0.1*) echo fixture-status; exit 0 ;; esac
 echo download >> "$EVENT_LOG"
-[ "${DOWNLOAD_FAIL:-0}" = 0 ] || exit 1
-while [ "$1" != -O ]; do shift; done
-cp "$FIRMWARE_SOURCE" "$2"
+exit 1
 ''', True)
         self.write('/mock/jsonfilter', '''#!/bin/sh
 case "$*" in
@@ -48,10 +46,11 @@ esac
         self.write('/mock/sleep', '#!/bin/sh\nexit 0\n', True)
         self.write('/mock/timeout', '#!/bin/sh\nshift\nexec "$@"\n', True)
         self.write('/mock/uci', '#!/bin/sh\necho "$ENABLED"\n', True)
-        self.env['FIRMWARE_SOURCE'] = str(self.root / 'firmware-source')
-        firmware = b'upstream fixture firmware'
-        self.write('/firmware-source', firmware)
-        self.write('/usr/lib/airsim/deps/agdsp.bin', firmware)
+        # Default: the device already has its own firmware. Tests for a missing
+        # file remove it; the package itself never carries or downloads one.
+        firmware = b'owner fixture firmware'
+        self.supplied = self.write('/owner/agdsp.bin', firmware)
+        self.firmware = self.write('/lib/firmware/agdsp.bin', 'device-owned firmware')
         self.state = self.root / 'mnt/mu300-disk/extra/.airsim-complete-install'
         self.ext = self.root / 'mnt/mu300-disk/extra/airsim-audio'
         files = {name: b'fixture tool\n' for name in
@@ -99,8 +98,8 @@ fi
             path.chmod(0o755)
         return path
 
-    def run_setup(self, mode='--install', **env):
-        return subprocess.run(['sh', str(self.root / 'setup'), mode], env=dict(self.env, **env), capture_output=True, text=True)
+    def run_setup(self, mode='--install', *args, **env):
+        return subprocess.run(['sh', str(self.root / 'setup'), mode, *map(str, args)], env=dict(self.env, **env), capture_output=True, text=True)
 
     def status(self):
         return (self.state / 'status').read_text().strip()
@@ -110,10 +109,14 @@ fi
         self.write('/sys/module/audio_reserve/parameters/missing', '0\n')
         self.write('/sys/module/audio_reserve/parameters/ranges', '0xaf700000,0x300000;0xafa00000,0x600000\n')
 
-    def test_first_install_downloads_stages_then_resumes_once_after_boot(self):
-        result = self.run_setup()
+    def test_first_install_stages_then_resumes_once_after_boot(self):
+        self.firmware.unlink()
+        result = self.run_setup('--install', '--firmware', self.supplied)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.status(), 'reboot_required')
+        self.assertEqual((self.state / 'firmware-source').read_text().strip(), 'owner_supplied')
+        self.assertEqual((self.state / 'supplied-firmware.sha256').read_text().strip(), sha(b'owner fixture firmware'))
+        self.assertEqual(self.firmware.read_bytes(), b'owner fixture firmware')
         self.assertNotIn('prepare\n', (self.root / 'events').read_text())
         self.assertEqual(self.run_setup('--resume').returncode, 0)
         self.assertEqual(self.status(), 'reboot_required')
@@ -122,55 +125,85 @@ fi
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.status(), 'ready')
         events = (self.root / 'events').read_text()
-        self.assertEqual(events.count('download\n'), 1)
+        self.assertNotIn('download', events)
         self.assertIn('airsim start\n', events)
         self.assertIn('airsim-audio-setup disable\n', events)
 
-    def test_bad_firmware_never_stages_or_claims_ready(self):
-        self.write('/firmware-source', 'wrong download')
-        self.write('/usr/lib/airsim/deps/agdsp.bin', 'wrong backup')
-        self.assertNotEqual(self.run_setup().returncode, 0)
+    def assert_no_firmware_and_not_staged(self, result):
+        self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.status(), 'failed')
         self.assertFalse(self.ext.exists())
-        self.assertFalse((self.root / 'lib/firmware/agdsp.bin').exists())
+        self.assertFalse(self.firmware.exists())
+        self.assertEqual(list(self.firmware.parent.glob('.airsim-firmware.*')), [])
+        self.assertNotIn('download', (self.root / 'events').read_text())
+        self.assertNotIn('stage ', (self.root / 'events').read_text())
 
-    def test_upstream_unavailable_uses_verified_bundled_backup(self):
-        result = self.run_setup(DOWNLOAD_FAIL='1')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.status(), 'reboot_required')
-        self.assertEqual((self.state / 'firmware-source').read_text().strip(), 'bundled_backup')
-        self.assertEqual((self.root / 'lib/firmware/agdsp.bin').read_bytes(), b'upstream fixture firmware')
-        self.next_boot()
-        self.assertEqual(self.run_setup('--resume', DOWNLOAD_FAIL='1').returncode, 0)
-        self.assertEqual(self.status(), 'ready')
-        self.assertEqual((self.root / 'events').read_text().count('download\n'), 1)
-
-    def test_corrupt_upstream_falls_back_without_installing_corrupt_bytes(self):
-        self.write('/firmware-source', 'wrong download')
+    def test_missing_firmware_stops_with_instructions_and_never_downloads(self):
+        self.firmware.unlink()
         result = self.run_setup()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.state / 'firmware-source').read_text().strip(), 'bundled_backup')
-        self.assertEqual((self.root / 'lib/firmware/agdsp.bin').read_bytes(), b'upstream fixture firmware')
+        self.assert_no_firmware_and_not_staged(result)
+        self.assertIn('is missing and is not part of this package', result.stderr)
+        self.assertIn('--install --firmware', result.stderr)
 
-    def test_valid_upstream_does_not_depend_on_backup(self):
-        self.write('/usr/lib/airsim/deps/agdsp.bin', 'wrong backup')
-        self.assertEqual(self.run_setup().returncode, 0)
-        self.assertEqual((self.state / 'firmware-source').read_text().strip(), 'upstream')
+    def test_bad_firmware_never_stages_or_claims_ready(self):
+        self.firmware.unlink()
+        self.supplied.write_bytes(b'wrong supplied file')
+        result = self.run_setup('--install', '--firmware', self.supplied)
+        self.assert_no_firmware_and_not_staged(result)
+        self.assertIn(sha(b'wrong supplied file'), result.stderr)
 
-    def test_missing_or_linked_backup_fails_closed_when_upstream_is_down(self):
-        path = self.root / 'usr/lib/airsim/deps/agdsp.bin'
-        path.unlink()
-        self.assertNotEqual(self.run_setup(DOWNLOAD_FAIL='1').returncode, 0)
-        path.symlink_to(self.root / 'firmware-source')
-        self.assertNotEqual(self.run_setup(DOWNLOAD_FAIL='1').returncode, 0)
+    def test_missing_empty_or_linked_supplied_firmware_fails_closed(self):
+        self.firmware.unlink()
+        link = self.root / 'owner/link'
+        link.symlink_to(self.supplied)
+        for path in (self.root / 'owner/absent', self.write('/owner/empty', ''), link):
+            self.assert_no_firmware_and_not_staged(self.run_setup('--install', '--firmware', path))
+
+    def test_copy_left_by_an_older_package_is_not_used(self):
+        self.firmware.unlink()
+        self.write('/usr/lib/airsim/deps/agdsp.bin', 'owner fixture firmware')
+        self.assert_no_firmware_and_not_staged(self.run_setup())
+
+    def test_empty_or_linked_device_firmware_needs_review(self):
+        self.firmware.write_bytes(b'')
+        self.assertNotEqual(self.run_setup('--install', '--firmware', self.supplied).returncode, 0)
+        self.assertEqual(self.firmware.read_bytes(), b'')
+        self.firmware.unlink()
+        self.firmware.symlink_to(self.root / 'owner/absent')
+        self.assertNotEqual(self.run_setup('--install', '--firmware', self.supplied).returncode, 0)
+        self.assertTrue(self.firmware.is_symlink())
         self.assertFalse(self.ext.exists())
-        self.assertFalse((self.root / 'lib/firmware/agdsp.bin').exists())
+
+    def test_invalid_arguments_do_not_create_state(self):
+        for args in (('--install', '--firmware'), ('--install', '--firmware', ''), ('--install', 'x'),
+                     ('--resume', '--firmware', self.supplied)):
+            self.assertNotEqual(self.run_setup(*args).returncode, 0)
+        self.assertFalse(self.state.exists())
 
     def test_existing_firmware_is_preserved_and_not_downloaded(self):
-        self.write('/lib/firmware/agdsp.bin', 'device-owned firmware')
-        self.assertEqual(self.run_setup().returncode, 0)
-        self.assertEqual((self.root / 'lib/firmware/agdsp.bin').read_text(), 'device-owned firmware')
+        self.assertEqual(self.run_setup('--install', '--firmware', self.supplied).returncode, 0)
+        self.assertEqual(self.firmware.read_text(), 'device-owned firmware')
+        self.assertFalse((self.state / 'firmware-source').exists())
         self.assertNotIn('download', (self.root / 'events').read_text())
+
+    def test_package_has_no_firmware_source(self):
+        files = [p for p in (ROOT / 'packaging/openwrt').rglob('*') if p.is_file()]
+        for path in files + [ROOT / 'scripts/package-apk.sh', ROOT / 'scripts/build.sh']:
+            text = path.read_text()
+            for forbidden in ('mu300-audio-firmware', 'fetch-firmware', 'deps/agdsp.bin', 'install --download'):
+                self.assertNotIn(forbidden, text, path)
+
+    def test_service_start_without_firmware_stops_before_hardware(self):
+        self.firmware.unlink()
+        source = self.redirect((ROOT / 'packaging/openwrt/root/usr/lib/airsim/prepare').read_text())
+        source = re.sub(r'^export PATH=.*$', 'export PATH="' + str(self.root / 'mock') + ':$PATH"', source, flags=re.M)
+        self.write('/prepare', source)
+        for tool in ('mu300-at', 'mu300-voice', 'mu300-audio-dsp', 'amixer', 'aplay', 'arecord'):
+            self.write('/mock/' + tool, '#!/bin/sh\necho "' + tool + ' $*" >> "$EVENT_LOG"\n', True)
+        result = subprocess.run(['sh', str(self.root / 'prepare')], env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('never downloaded', result.stderr)
+        self.assertEqual((self.root / 'events').read_text(), '')
 
     def test_preflight_failure_does_not_create_state_or_touch_hardware(self):
         self.assertNotEqual(self.run_setup(PREFLIGHT_FAIL='1').returncode, 0)

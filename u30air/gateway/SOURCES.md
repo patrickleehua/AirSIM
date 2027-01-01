@@ -36,8 +36,8 @@ Download `airsim-mu300-0.1.0-r28-sources.tar.gz` alongside the binary package.
 It contains plugin sources, the patched Agent and its notices, vendored Go sources,
 audio driver/tool sources, ALSA sources, OpenWrt recipes and MU300 kernel build recipes.
 No private signing keys, device state or user messages/audio are included. The source
-archive does not contain the DSP binary; the APK's independent
-firmware backup and its upstream license status are documented in
+archive and the U30 Air branch APK do not contain the DSP binary; its identity and
+upstream license status are documented in
 `docs/DSP_FIRMWARE_PROVENANCE.md`.
 
 ## Source map
@@ -78,9 +78,9 @@ The R28 APK contains the bridge, Agent, isolated ALSA tools and the hash-pinned
 `airsim-audio-0.1.0-r16.tar.gz` recovery payload: 24 rebuilt modules and static tools.
 The installation workflow selects only its exact kernel/configuration profile,
 backs up replaced files and continues preparation after an arranged boot when
-needed. For missing DSP firmware, try the pinned upstream URL, then fall back to
-the APK's verified offline copy from a locally preserved upstream repository.
-Both paths require the same fixed SHA-256; existing device firmware is preserved.
+needed. Missing DSP firmware stops the setup; it is never downloaded or bundled in
+this branch. An owner-supplied file must match the fixed SHA-256; existing device
+firmware is preserved.
 This binary has no upstream license declaration and is not relicensed under the
 plugin's license; see `docs/DSP_FIRMWARE_PROVENANCE.md`. The legacy kernel modules
 are not used.
