@@ -27,5 +27,7 @@ jobs:
         run: test -z "$(git status --porcelain)"
       - name: Test
         run: u30air/scripts/test.sh
+      - name: Doctor script
+        run: u30air/tests/hardware/run.sh
       - name: Build twice and compare
         run: u30air/scripts/build.sh --verify
