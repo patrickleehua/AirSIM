@@ -89,6 +89,7 @@ func (m *protocolModem) ring(number string) {
 func protocolAgent(t *testing.T) (*agent, *protocolModem) {
 	t.Helper()
 	dir := t.TempDir()
+	t.Setenv("AIRSIM_RUNTIME_PROFILE", "mu300-openwrt") // the device mode below depends on it
 	t.Setenv("AIRSIM_MU300_MODE", "local") // never let the push path reach a Relay
 	m := &protocolModem{}
 	b := newMU300SMSBackend(dir)
@@ -294,8 +295,11 @@ func TestProtocolServe(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.Handle("/", a.routes(testLogger()))
 	mux.HandleFunc("/sim/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/sim/ring" {
+		switch r.URL.Path {
+		case "/sim/ring":
 			m.ring("15550001111")
+		case "/sim/mode-cloud", "/sim/mode-local": // as set by the owner in LuCI
+			os.Setenv("AIRSIM_MU300_MODE", strings.TrimPrefix(r.URL.Path, "/sim/mode-"))
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()

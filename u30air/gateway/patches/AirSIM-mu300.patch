@@ -6019,6 +6019,186 @@ index 0000000..95479ca
 +		t.Fatal("strict registration validation was disabled")
 +	}
 +}
+diff --git a/module/module-agent/mu300_push_refresh.go b/module/module-agent/mu300_push_refresh.go
+new file mode 100644
+index 0000000..b65c369
+--- /dev/null
++++ b/module/module-agent/mu300_push_refresh.go
+@@ -0,0 +1,38 @@
++package main
++
++import (
++	"crypto/subtle"
++	"errors"
++	"strings"
++)
++
++// A paired phone may refresh its own push tokens over the LAN. The gateway marks
++// every authenticated LAN request with mu300OwnerHeader, and pairing has none:
++// only pairing may choose the phone, the Relay or the mode. The caller holds
++// registerMu, so a pairing cannot finish between this check and the write.
++func (p *pushManager) mu300CheckRefresh(next pushRegistration) error {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.mu300LocalOnlyLocked() {
++		return errors.New("网关处于局域网模式，或手机未以云端模式配对，未登记推送；如需推送请以云端模式重新配对")
++	}
++	if !p.cloudEnabledLocked() || next.LocalMode || next.CloudEnabled != nil && !*next.CloudEnabled {
++		return errors.New("云端设置与配对时不同，未登记推送；请重新配对")
++	}
++	if strings.TrimSpace(next.DeviceID) != p.config.DeviceID ||
++		subtle.ConstantTimeCompare([]byte(next.DeviceSecret), []byte(p.config.DeviceSecret)) != 1 {
++		return errors.New("推送已登记给另一台手机，未更改；如需改用这台手机请重新配对")
++	}
++	if strings.TrimRight(strings.TrimSpace(next.RelayURL), "/") != p.config.RelayURL {
++		return errors.New("Relay 地址与配对时不同，未登记推送；请重新配对")
++	}
++	return nil
++}
++
++// No phone is registered for the cloud, or the device owner turned it off.
++func (p *pushManager) mu300LocalOnlyLocked() bool {
++	if currentRuntimeProfile().Name != "mu300-openwrt" {
++		return p.config.LocalMode
++	}
++	return p.config.LocalMode || p.config.DeviceID == "" || mu300CloudPolicy(p.config) == "local_mode"
++}
+diff --git a/module/module-agent/mu300_push_refresh_test.go b/module/module-agent/mu300_push_refresh_test.go
+new file mode 100644
+index 0000000..03bad79
+--- /dev/null
++++ b/module/module-agent/mu300_push_refresh_test.go
+@@ -0,0 +1,130 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++const refreshRelay = "https://127.0.0.1:1" // refuses connections; nothing leaves this computer
++
++func refreshAgent(t *testing.T, paired map[string]any) *agent {
++	t.Helper()
++	t.Setenv("AIRSIM_RUNTIME_PROFILE", "mu300-openwrt")
++	t.Setenv("AIRSIM_MU300_MODE", "cloud")
++	t.Setenv("AIRSIM_MU300_RELAY", "")
++	a := &agent{profile: runtimeProfileFrom("mu300-openwrt"), push: newPushManager(filepath.Join(t.TempDir(), "push.json")), at: newATPort("mu300-atd")}
++	if paired != nil {
++		if code, body := refreshPost(t, a, "", paired); code != 200 {
++			t.Fatalf("pairing: %d %s", code, body)
++		}
++	}
++	return a
++}
++
++func refreshPost(t *testing.T, a *agent, owner string, reg map[string]any) (int, string) {
++	t.Helper()
++	body, _ := json.Marshal(reg)
++	r := httptest.NewRequest("POST", "/api/push/register", bytes.NewReader(body))
++	if owner != "" {
++		r.Header.Set(mu300OwnerHeader, owner)
++	}
++	w := httptest.NewRecorder()
++	a.pushRegister(w, r)
++	return w.Code, w.Body.String()
++}
++
++func refreshBody(changes map[string]any) map[string]any {
++	reg := map[string]any{"cloud_enabled": true, "local_mode": false, "device_id": "phone-a", "device_secret": strings.Repeat("a", 32),
++		"voip_token": strings.Repeat("1a", 32), "alert_token": strings.Repeat("2b", 32), "bundle_id": "com.example.airsim",
++		"environment": "sandbox", "relay_url": refreshRelay, "android_agent_id": "mu300-fixture", "android_agent_kind": "mu300"}
++	for k, v := range changes {
++		reg[k] = v
++	}
++	return reg
++}
++
++const refreshOwner = "wlan:0000000000000000000000000000000000000000000000000000000000000001"
++
++func TestMU300PushRefreshUpdatesOnlyTheSamePhone(t *testing.T) {
++	a := refreshAgent(t, refreshBody(nil))
++	epoch := a.push.config.commandEpoch
++	// A TestFlight build replaces the tokens and the APNs environment.
++	fresh := refreshBody(map[string]any{"voip_token": strings.Repeat("3C", 32), "environment": "production", "relay_url": refreshRelay + "/"})
++	if code, body := refreshPost(t, a, refreshOwner, fresh); code != 200 {
++		t.Fatalf("refresh refused: %d %s", code, body)
++	}
++	saved := newPushManager(a.push.configPath).config
++	if saved.VoIPToken != strings.Repeat("3c", 32) || saved.Environment != "production" || saved.RelayURL != refreshRelay || saved.AndroidAgentID != "mu300-fixture" {
++		t.Fatalf("refresh not saved: environment %q, Relay %q, Agent %q", saved.Environment, saved.RelayURL, saved.AndroidAgentID)
++	}
++	if a.push.config.commandEpoch != epoch {
++		t.Fatal("a token refresh dropped the command channel")
++	}
++}
++
++func TestMU300PushRefreshRefusals(t *testing.T) {
++	type change = map[string]any
++	for name, tc := range map[string]struct {
++		paired, request change
++		mode, relay     string
++		code            int
++	}{
++		"other phone":               {request: change{"device_id": "phone-b", "device_secret": strings.Repeat("b", 32)}},
++		"same ID, other secret":     {request: change{"device_secret": strings.Repeat("b", 32)}},
++		"same secret, other ID":     {request: change{"device_id": "phone-b"}},
++		"other Relay":               {request: change{"relay_url": "https://127.0.0.1:2"}},
++		"Relay removed":             {request: change{"relay_url": ""}},
++		"switch to local":           {request: change{"local_mode": true, "cloud_enabled": false}},
++		"cloud turned off":          {request: change{"cloud_enabled": false}},
++		"cloud was off at pairing":  {paired: change{"cloud_enabled": false}},
++		"gateway in local mode":     {mode: "local"},
++		"gateway mode is invalid":   {mode: "other"},
++		"gateway names other Relay": {relay: "https://127.0.0.1:2"},
++		"bad token":                 {request: change{"voip_token": "not-a-token"}, code: 400},
++		"unknown field":             {request: change{"unexpected": true}, code: 400},
++	} {
++		t.Run(name, func(t *testing.T) {
++			a := refreshAgent(t, refreshBody(tc.paired))
++			before, _ := os.ReadFile(a.push.configPath)
++			if tc.mode != "" {
++				t.Setenv("AIRSIM_MU300_MODE", tc.mode)
++			}
++			t.Setenv("AIRSIM_MU300_RELAY", tc.relay)
++			if tc.code == 0 {
++				tc.code = 409
++			}
++			code, body := refreshPost(t, a, refreshOwner, refreshBody(tc.request))
++			after, _ := os.ReadFile(a.push.configPath)
++			if code != tc.code || !bytes.Equal(before, after) {
++				t.Fatalf("HTTP %d %s, saved registration changed: %v", code, body, !bytes.Equal(before, after))
++			}
++			if strings.Contains(body, strings.Repeat("a", 32)) || strings.Contains(body, strings.Repeat("b", 32)) {
++				t.Fatal("refusal repeats a secret")
++			}
++		})
++	}
++}
++
++// iOS reads local_mode before it offers cloud credentials, and then stops.
++func TestMU300PushStatusReportsLocalOnly(t *testing.T) {
++	a := refreshAgent(t, nil)
++	if !a.push.status().LocalMode {
++		t.Error("no cloud pairing is not reported")
++	}
++	if code, _ := refreshPost(t, a, refreshOwner, refreshBody(nil)); code != 409 {
++		t.Errorf("phone paired locally enrolled itself in the cloud: HTTP %d", code)
++	}
++	a = refreshAgent(t, refreshBody(nil))
++	if a.push.status().LocalMode {
++		t.Error("cloud pairing reported as local")
++	}
++	t.Setenv("AIRSIM_MU300_MODE", "local")
++	if !a.push.status().LocalMode {
++		t.Error("local mode is not reported")
++	}
++}
 diff --git a/module/module-agent/mu300_redial.go b/module/module-agent/mu300_redial.go
 new file mode 100644
 index 0000000..33f0fdf
@@ -11000,7 +11180,7 @@ index 0000000..cdf375f
 +	}
 +}
 diff --git a/module/module-agent/push.go b/module/module-agent/push.go
-index dabc119..bb3127b 100644
+index dabc119..d3e2209 100644
 --- a/module/module-agent/push.go
 +++ b/module/module-agent/push.go
 @@ -33,6 +33,7 @@ type pushRegistration struct {
@@ -11011,7 +11191,7 @@ index dabc119..bb3127b 100644
  	BundleID                     string   `json:"bundle_id"`
  	Environment                  string   `json:"environment"`
  	RelayURL                     string   `json:"relay_url"`
-@@ -49,17 +50,19 @@ type pushRegistration struct {
+@@ -49,17 +50,20 @@ type pushRegistration struct {
  }
  
  type pushStatus struct {
@@ -11028,6 +11208,7 @@ index dabc119..bb3127b 100644
 -	WANInterface     string `json:"wan_interface,omitempty"`
 +	CommandConnected  bool   `json:"command_connected"`
 +	ManagementBlocked string `json:"management_blocked,omitempty"`
++	LocalMode         bool   `json:"local_mode"` // iOS then stops offering cloud credentials
 +	CloudEnabled      bool   `json:"cloud_enabled"`
 +	Configured        bool   `json:"configured"`
 +	CallPushReady     bool   `json:"call_push_ready"`
@@ -11042,7 +11223,7 @@ index dabc119..bb3127b 100644
  }
  
  type incomingPushEvent struct {
-@@ -79,6 +82,8 @@ type incomingPushEvent struct {
+@@ -79,6 +83,8 @@ type incomingPushEvent struct {
  }
  
  type incomingSMSPushEvent struct {
@@ -11051,7 +11232,7 @@ index dabc119..bb3127b 100644
  	Event        string `json:"event"`
  	DeviceID     string `json:"device_id"`
  	DeviceSecret string `json:"device_secret"`
-@@ -115,32 +120,39 @@ type callStatePushEvent struct {
+@@ -115,32 +121,39 @@ type callStatePushEvent struct {
  }
  
  type agentHeartbeatSnapshot struct {
@@ -11108,7 +11289,15 @@ index dabc119..bb3127b 100644
  }
  
  type pushManager struct {
-@@ -339,6 +351,15 @@ func validatePushRegistration(registration pushRegistration) error {
+@@ -149,6 +162,7 @@ type pushManager struct {
+ 	commandRetryAt   time.Time
+ 	lastCommandPull  time.Time
+ 	mu               sync.Mutex
++	registerMu       sync.Mutex // held across checking and storing a registration
+ 	configPath       string
+ 	config           pushRegistration
+ 	client           *http.Client
+@@ -339,6 +353,15 @@ func validatePushRegistration(registration pushRegistration) error {
  }
  
  func (p *pushManager) store(registration pushRegistration) error {
@@ -11124,7 +11313,7 @@ index dabc119..bb3127b 100644
  	registration.DeviceID = strings.TrimSpace(registration.DeviceID)
  	registration.BundleID = strings.TrimSpace(registration.BundleID)
  	registration.RelayURL = strings.TrimRight(strings.TrimSpace(registration.RelayURL), "/")
-@@ -441,6 +462,9 @@ func syncPushConfigDirectory(path string) error {
+@@ -441,6 +464,9 @@ func syncPushConfigDirectory(path string) error {
  }
  
  func (p *pushManager) cloudEnabledLocked() bool {
@@ -11134,7 +11323,7 @@ index dabc119..bb3127b 100644
  	if p.config.LocalMode {
  		return false
  	}
-@@ -464,17 +488,19 @@ func (p *pushManager) status() pushStatus {
+@@ -464,17 +490,20 @@ func (p *pushManager) status() pushStatus {
  	cloudEnabled := p.cloudEnabledLocked()
  	baseReady := cloudEnabled && p.config.DeviceID != "" && p.config.RelayURL != ""
  	return pushStatus{
@@ -11151,6 +11340,7 @@ index dabc119..bb3127b 100644
 -		WANInterface:     detectPushWANInterface(),
 +		CommandConnected:  cloudEnabled && p.commandConnected,
 +		ManagementBlocked: mu300CloudPolicy(p.config),
++		LocalMode:         p.mu300LocalOnlyLocked(),
 +		CloudEnabled:      cloudEnabled,
 +		Configured:        p.config.LocalMode || baseReady && (p.config.VoIPToken != "" || p.config.AlertToken != "" || p.config.WatchVoIPToken != ""),
 +		CallPushReady:     baseReady && (p.config.VoIPToken != "" || p.config.WatchVoIPToken != ""),
@@ -11165,7 +11355,7 @@ index dabc119..bb3127b 100644
  	}
  }
  
-@@ -482,7 +508,11 @@ func (p *pushManager) sendRegistration() error {
+@@ -482,7 +511,11 @@ func (p *pushManager) sendRegistration() error {
  	p.mu.Lock()
  	registration := p.config
  	client := p.client
@@ -11177,7 +11367,7 @@ index dabc119..bb3127b 100644
  	if registration.CloudEnabled != nil && !*registration.CloudEnabled {
  		return nil
  	}
-@@ -501,6 +531,10 @@ func (p *pushManager) sendRegistration() error {
+@@ -501,6 +534,10 @@ func (p *pushManager) sendRegistration() error {
  }
  
  func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error) {
@@ -11188,7 +11378,7 @@ index dabc119..bb3127b 100644
  	if call.Direction != "incoming" || (call.State != "incoming" && call.State != "waiting") {
  		return false, nil
  	}
-@@ -522,10 +556,18 @@ func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error)
+@@ -522,10 +559,18 @@ func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error)
  		generation = p.lastGeneration
  	} else {
  		var err error
@@ -11211,7 +11401,7 @@ index dabc119..bb3127b 100644
  		}
  		secret, err = randomCallSecret()
  		if err != nil {
-@@ -601,9 +643,10 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
+@@ -601,9 +646,10 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
  	p.mu.Unlock()
  
  	payload := incomingSMSPushEvent{
@@ -11224,7 +11414,7 @@ index dabc119..bb3127b 100644
  		Timestamp: message.Timestamp.UTC().Format(time.RFC3339Nano),
  	}
  	err := p.postJSON(client, registration.RelayURL+"/v1/events/sms", payload)
-@@ -626,8 +669,8 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
+@@ -626,8 +672,8 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
  	return true, nil
  }
  
@@ -11235,7 +11425,7 @@ index dabc119..bb3127b 100644
  		(owner != "watch" && owner != "iphone") ||
  		(phase != "active" && phase != "ended") {
  		return errors.New("通话所有权事件无效")
-@@ -636,7 +679,6 @@ func (p *pushManager) sendCallOwner(callID, callUUID, owner, phase string) error
+@@ -636,7 +682,6 @@ func (p *pushManager) sendCallOwner(callID, callUUID, owner, phase string) error
  	registration := p.config
  	client := p.client
  	cloudEnabled := p.cloudEnabledLocked()
@@ -11243,7 +11433,7 @@ index dabc119..bb3127b 100644
  	p.mu.Unlock()
  	if !cloudEnabled || registration.RelayURL == "" || registration.AlertToken == "" {
  		return nil
-@@ -686,6 +728,9 @@ func validCallLifecyclePhase(phase string) bool {
+@@ -686,6 +731,9 @@ func validCallLifecyclePhase(phase string) bool {
  }
  
  func (p *pushManager) sendHeartbeat(snapshot agentHeartbeatSnapshot) error {
@@ -11253,7 +11443,7 @@ index dabc119..bb3127b 100644
  	if snapshot.CellularState != "registered" && snapshot.CellularState != "searching" &&
  		snapshot.CellularState != "denied" && snapshot.CellularState != "unregistered" {
  		return errors.New("蜂窝心跳状态无效")
-@@ -696,20 +741,31 @@ func (p *pushManager) sendHeartbeat(snapshot agentHeartbeatSnapshot) error {
+@@ -696,20 +744,31 @@ func (p *pushManager) sendHeartbeat(snapshot agentHeartbeatSnapshot) error {
  	cloudEnabled := p.cloudEnabledLocked()
  	p.mu.Unlock()
  	if !cloudEnabled || registration.RelayURL == "" {
@@ -11289,7 +11479,7 @@ index dabc119..bb3127b 100644
  }
  
  func (p *pushManager) commandRegistration() (pushRegistration, bool) {
-@@ -784,17 +840,24 @@ func (p *pushManager) postJSON(client *http.Client, endpoint string, value any)
+@@ -784,17 +843,24 @@ func (p *pushManager) postJSON(client *http.Client, endpoint string, value any)
  }
  
  func (p *pushManager) postJSONResponse(client *http.Client, endpoint string, value, output any) error {
@@ -11316,7 +11506,22 @@ index dabc119..bb3127b 100644
  	if err != nil {
  		return err
  	}
-@@ -891,6 +954,16 @@ func (a *agent) syncPushRegistration() {
+@@ -839,6 +905,14 @@ func (a *agent) pushRegister(response http.ResponseWriter, request *http.Request
+ 	if !decodeJSON(response, request, &registration) {
+ 		return
+ 	}
++	a.push.registerMu.Lock()
++	defer a.push.registerMu.Unlock()
++	if request.Header.Get(mu300OwnerHeader) != "" {
++		if err := a.push.mu300CheckRefresh(registration); err != nil {
++			writeError(response, http.StatusConflict, err.Error())
++			return
++		}
++	}
+ 	if err := a.push.store(registration); err != nil {
+ 		writeError(response, http.StatusBadRequest, err.Error())
+ 		return
+@@ -891,6 +965,16 @@ func (a *agent) syncPushRegistration() {
  			time.Sleep(time.Duration(1<<attempt) * time.Second)
  		}
  		if err := a.push.sendRegistration(); err == nil {
@@ -11333,7 +11538,7 @@ index dabc119..bb3127b 100644
  			if syncErr := a.syncCloudCommandsOnce(); syncErr != nil {
  				a.debug.add("cloud-command", "pull_failed", "注册后拉取待处理命令失败", syncErr.Error(), nil)
  			}
-@@ -925,7 +998,7 @@ func (a *agent) scheduleIncomingPush(callID string) {
+@@ -925,7 +1009,7 @@ func (a *agent) scheduleIncomingPush(callID string) {
  			if attempt > 0 {
  				time.Sleep(time.Duration(1<<attempt) * time.Second)
  			}

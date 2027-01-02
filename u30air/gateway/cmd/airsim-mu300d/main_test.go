@@ -1,6 +1,7 @@
 package main
 
 import (
+	"airsim.local/mu300/internal/gateway"
 	"airsim.local/mu300/internal/pairing"
 	"encoding/json"
 	"net/http"
@@ -15,7 +16,7 @@ func TestCurrentIOSRegistrationAdapter(t *testing.T) {
 	if e := json.Unmarshal([]byte(`{"device_id":"fixture-device","device_secret":"fixture-secret","voip_token":"fixture-token","relay_url":"https://example.test","android_agent_id":"untrusted-client-default","vowlan_secret":"local-gateway-secret","notification_forwarding":{"enabled":true}}`), &reg); e != nil {
 		t.Fatal(e)
 	}
-	prepareRegistration(reg, "mu300-fixture")
+	gateway.PrepareRegistration(reg, "mu300-fixture")
 	for _, key := range []string{"vowlan_secret", "notification_forwarding"} {
 		if _, ok := reg[key]; ok {
 			t.Fatalf("client-only field forwarded: %s", key)

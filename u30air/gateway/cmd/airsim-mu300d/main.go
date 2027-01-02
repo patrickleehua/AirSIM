@@ -569,7 +569,7 @@ func (d *daemon) claim(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		result = nil
-		prepareRegistration(reg, d.deviceID)
+		gateway.PrepareRegistration(reg, d.deviceID)
 		body, _ := json.Marshal(reg)
 		defer clear(body)
 		req, _ := http.NewRequestWithContext(r.Context(), "POST", "http://127.0.0.1:8575/api/push/register", bytes.NewReader(body))
@@ -630,17 +630,4 @@ func pairStorageFailure(w http.ResponseWriter) {
 		"message":             "Device could not save the pairing. Check writable storage and free space, then request a new pairing code; do not retry the old code.",
 		"retry_with_new_code": true,
 	})
-}
-
-// These fields belong to the phone-side gateway, not the Go Agent's strict
-// pushRegistration schema. MU300 has no Android notification-forwarding source.
-// Preserve all cloud credentials; never log the decrypted registration.
-func prepareRegistration(reg map[string]any, deviceID string) {
-	delete(reg, "vowlan_secret")
-	delete(reg, "notification_forwarding")
-	reg["android_agent_id"] = deviceID
-	reg["android_agent_kind"] = "mu300"
-	reg["android_device_name"] = "AirSIM MU300"
-	reg["android_manufacturer"] = "ZTE"
-	reg["android_model"] = "MU300"
 }
