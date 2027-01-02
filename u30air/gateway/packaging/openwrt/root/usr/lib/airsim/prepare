@@ -1,5 +1,11 @@
 #!/bin/sh
 set -eu
+# No-audio mode: no DSP, sound tools or voice service. Calls are refused.
+if [ -e /mnt/mu300-disk/extra/airsim/data/no-audio ]; then
+ export PATH="/usr/lib/airsim/bin:$PATH:/opt/mu300/bin:/opt/mu300/busybox-bin"
+ command -v mu300-at >/dev/null || { echo 'Missing mu300-at' >&2; exit 1; }
+ exit 0
+fi
 if [ -x /usr/lib/airsim/audio-setup ]; then
  state=$(/usr/lib/airsim/audio-setup --status)
  case "$state" in

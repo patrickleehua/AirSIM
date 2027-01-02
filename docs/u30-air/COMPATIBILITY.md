@@ -117,12 +117,15 @@ ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < u30air/scripts/doctor.sh
 | `stop` | 有必须先解决的问题，不安装、不换内核 |
 | `action-needed` | 内核匹配，还差几步 |
 | `ready-for-call-test` | 前提齐全，可以安排通话测试；不代表有声音 |
+| `no-audio-mode` | 正在使用无声音模式：通话已关闭，配对、状态和短信可用 |
+
+`no_audio_mode_possible=yes` 表示没有发现通话声音以外的阻碍，可以用无声音模式先测配对和短信。使用该模式时，只影响声音的问题列在 `audio_items`，不算 `blockers`。
 
 | 检查结果 | 怎么做 | 需要你批准什么 |
 |---|---|---|
 | `not-u30air`、`not-aarch64`、`not-openwrt` | 停止，本方案不适用 | — |
 | `kernel-config-unavailable` | 停止，先查为什么读不到内核配置 | — |
-| 内核 5.4 + `kernel-config-mismatch` | 不装驱动。换回官方 5.4 内核，或按现有配置重新编译 | 换内核并重启 |
+| 内核 5.4 + `kernel-config-mismatch` | 不装驱动，可先用无声音模式。换回官方 5.4 内核，或按现有配置重新编译 | 换内核并重启 |
 | 内核 6.18.67 + `kernel-config-mismatch` 或 `kernel-build-not-audited` | 见下面“三条路” | 取决于选哪条 |
 | `kernel-modules-mismatch` | 内核和自带模块不是一套，停止并核对内核包 | — |
 | `kernel-unsupported`（如 7.3.8） | 见下面“三条路” | 取决于选哪条 |
@@ -139,7 +142,7 @@ ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < u30air/scripts/doctor.sh
 
 ### 内核不匹配时的三条路
 
-1. **先不换内核。** 风险最低，但现有安装包在音频准备失败时不启用任何服务，配对和短信也不能用。要先测这些，需由我们另做一个不含声音的测试模式。
+1. **先不换内核，用无声音模式。** 风险最低。安装后运行 `/usr/lib/airsim/activate --without-audio`，可以测配对、状态和短信，不能打电话。需要你批准：安装和运行这条命令；不重启，不写启动分区。做法和限制见 [`u30air/README.md`](../../u30air/README.md#无声音模式)。模拟测试已通过（`simulated`），真机 `not-tested`。
 2. **换到官方 5.4 内核。** 在我们查阅过的资料里，只有这个组合有详细的 U30 Air 双向通话记录。需要你批准：写入启动分区、重启、安装音频包、提供固件。动手前先备份，并确认 `mu300-update rollback-boot` 可以退回。
 3. **留在 6.18。** 先由我们为 v2026.12.21.1 重新编译并审核驱动，这一步不碰设备。之后才需要你批准安装、重启、提供固件和参数文件。6.18 的 U30 Air 通话结果我们无法查证（原作者仓库的许可不允许我们阅读），风险高于第 2 条。
 

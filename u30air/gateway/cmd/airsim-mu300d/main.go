@@ -44,6 +44,7 @@ type daemon struct {
 	settings      managementSettings
 	directHosts   map[string]bool
 	tunnel        string
+	noAudio       bool
 }
 
 func main() {
@@ -85,6 +86,10 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	}
+	noAudio := noAudioMode(*data)
+	if noAudio && (*trialArm || *trial || *selfTest != 0) {
+		log.Fatal("no-audio mode: call audio is off; leave it with /usr/lib/airsim/activate")
 	}
 	if *trialArm || *trialRevoke {
 		var err error
@@ -191,7 +196,7 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	d := &daemon{lan: lan, ifname: settings.Interface, settings: settings, deviceID: id, client: &http.Client{Timeout: 10 * time.Second}}
+	d := &daemon{lan: lan, ifname: settings.Interface, settings: settings, deviceID: id, client: &http.Client{Timeout: 10 * time.Second}, noAudio: noAudio}
 	if err := d.bridge.ConfigureGain(*downlinkGain, *uplinkGain); err != nil {
 		log.Fatal(err)
 	}
@@ -199,8 +204,16 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	d.gateway.SetWatchBackend(gateway.NewMU300WatchBackend())
-	d.gateway.SetEarlyMediaBackend(gateway.NewMU300EarlyMediaBackend(d.bridge.OpenEarlyMedia))
+	capabilities := "caps=control,pcm"
+	if noAudio {
+		// Without backends, Watch calls and early media are unsupported as well.
+		log.Print("no-audio mode: calls are off; pairing, status and SMS stay available")
+		d.gateway.DisableCalls()
+		capabilities = "caps=control"
+	} else {
+		d.gateway.SetWatchBackend(gateway.NewMU300WatchBackend())
+		d.gateway.SetEarlyMediaBackend(gateway.NewMU300EarlyMediaBackend(d.bridge.OpenEarlyMedia))
+	}
 	if *trial {
 		d.gateway.SetEarlyMediaBackend(gateway.NewMU300EarlyMediaTrialBackend(d.bridge.OpenEarlyMedia, filepath.Join(*data, "early-media-trial.json")))
 	}
@@ -209,31 +222,19 @@ func main() {
 		log.Fatal(e)
 	}
 	gwAd, e := zeroconf.Register("AirSIM-MU300-"+id[len(id)-8:], "_airsim-vowlan._tcp", "local.", settings.ControlPort,
-		[]string{"v=1", "agent_id=" + id, "agent_kind=mu300", "device_name=AirSIM MU300", "manufacturer=ZTE", "model=MU300", "host=" + lan, "control_port=" + portText(settings.ControlPort), "pcm_port=" + portText(settings.PCMPort), "caps=control,pcm"}, []net.Interface{*lanInterface})
+		[]string{"v=1", "agent_id=" + id, "agent_kind=mu300", "device_name=AirSIM MU300", "manufacturer=ZTE", "model=MU300", "host=" + lan, "control_port=" + portText(settings.ControlPort), "pcm_port=" + portText(settings.PCMPort), capabilities}, []net.Interface{*lanInterface})
 	if e != nil {
 		log.Print("Bonjour unavailable; manual IP pairing remains available")
 	} else {
 		defer gwAd.Shutdown()
 	}
-	listener, e := net.Listen("tcp", "127.0.0.1:7580")
-	if e != nil {
-		log.Fatal(e)
-	}
-	defer listener.Close()
-	var sessions sync.WaitGroup
-	acceptedDone := make(chan struct{})
-	go func() { <-ctx.Done(); listener.Close() }()
-	go func() {
-		defer close(acceptedDone)
-		for {
-			c, e := listener.Accept()
-			if e != nil {
-				return
-			}
-			sessions.Add(1)
-			go func() { defer sessions.Done(); d.bridge.Handle(ctx, c) }()
+	closePCM := func() {}
+	if !noAudio { // The DSP socket does not exist in no-audio mode.
+		closePCM, e = d.servePCM(ctx)
+		if e != nil {
+			log.Fatal(e)
 		}
-	}()
+	}
 	admin := http.NewServeMux()
 	admin.HandleFunc("/status", d.status)
 	admin.HandleFunc("/sms/status", d.smsStatus)
@@ -304,12 +305,35 @@ func main() {
 	for _, s := range servers {
 		s.Close()
 	}
-	listener.Close()
 	listeners.close()
 	d.gateway.Shutdown()
-	<-acceptedDone
-	sessions.Wait()
+	closePCM()
 }
+
+// servePCM owns the loopback DSP socket. The returned function stops accepting
+// and waits for running sessions.
+func (d *daemon) servePCM(ctx context.Context) (func(), error) {
+	listener, e := net.Listen("tcp", "127.0.0.1:7580")
+	if e != nil {
+		return nil, e
+	}
+	var sessions sync.WaitGroup
+	acceptedDone := make(chan struct{})
+	go func() { <-ctx.Done(); listener.Close() }()
+	go func() {
+		defer close(acceptedDone)
+		for {
+			c, e := listener.Accept()
+			if e != nil {
+				return
+			}
+			sessions.Add(1)
+			go func() { defer sessions.Done(); d.bridge.Handle(ctx, c) }()
+		}
+	}()
+	return func() { listener.Close(); <-acceptedDone; sessions.Wait() }, nil
+}
+
 func identity(path string) (string, error) {
 	if b, e := os.ReadFile(path); e == nil && len(b) > 0 {
 		return string(b), nil
@@ -371,7 +395,7 @@ func (d *daemon) status(w http.ResponseWriter, r *http.Request) {
 	bonjour := d.advertisement != nil
 	d.adMu.Unlock()
 	calls := d.callsSnapshot(r.Context())
-	write(w, 200, map[string]any{"product": "AirSIM for MU300", "version": version, "running": true, "lan_ip": d.lan, "tunnel_ip": d.tunnel, "pairing_port": d.settings.PairPort, "control_port": d.settings.ControlPort, "pcm_port": d.settings.PCMPort, "mode": d.settings.Mode, "bonjour_pairing": session != nil && bonjour, "agent_id": d.deviceID, "pairing": session, "paired_this_boot": paired, "audio": d.bridge.Status(), "gateway": d.gateway.Diagnostics(), "devices": dev, "audio_available": e == nil, "agent": d.agentHealth(), "sim": d.agentGet("/api/status"), "relay": d.agentGet("/api/push/status"), "call_active": !calls.Available || len(calls.Calls) > 0, "calls": calls,
+	write(w, 200, map[string]any{"no_audio": d.noAudio, "product": "AirSIM for MU300", "version": version, "running": true, "lan_ip": d.lan, "tunnel_ip": d.tunnel, "pairing_port": d.settings.PairPort, "control_port": d.settings.ControlPort, "pcm_port": d.settings.PCMPort, "mode": d.settings.Mode, "bonjour_pairing": session != nil && bonjour, "agent_id": d.deviceID, "pairing": session, "paired_this_boot": paired, "audio": d.bridge.Status(), "gateway": d.gateway.Diagnostics(), "devices": dev, "audio_available": e == nil && !d.noAudio, "agent": d.agentHealth(), "sim": d.agentGet("/api/status"), "relay": d.agentGet("/api/push/status"), "call_active": !calls.Available || len(calls.Calls) > 0, "calls": calls,
 		// Read last: the page compares it with its own clock before pairing.
 		// Seconds, because this reply passes through the router's shell JSON tool.
 		"device_time": time.Now().Unix()})

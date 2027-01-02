@@ -195,6 +195,21 @@ case_installed() {
     printf 'P:luci-app-airsim\nV:0.1.0-r31\n' >> "$r/lib/apk/db/installed"
     doctor; want airsim_package=0.1.0-r31 airsim_version=0.1.0-r31 airsim_enabled=yes airsim_running=yes tcp_8580=airsim-mu300d \
         tcp_8582=airsim-mu300d pcm_in_use=yes verdict=action-needed todo=pcm-in-use; }
+no_audio() { put "$r/mnt/mu300-disk/extra/airsim/data/no-audio" without-audio; }
+says() { grep -Fq -- "$1" "$W/out/$C.txt" || bad "does not say: $1"; }
+case_no_audio_mode() {   # an unsupported kernel without sound, firmware or audio tools, and the gateway running
+    put "$r/proc/sys/kernel/osrelease" 7.3.8; rm -rf "$r/lib/firmware/agdsp.bin" "$r/sys/module" "$r/proc/asound"; no_audio
+    proc "$r" 600 1 airsim-mu300d 'socket:[9001]' /usr/lib/airsim/airsim-mu300d; listen "$r" 2184 9001
+    doctor; want airsim_no_audio_mode=yes verdict=no-audio-mode blockers=none todo=none audio_items=kernel-unsupported
+    says '无声音模式：通话已关闭'; says '[通话] 当前内核没有可用的通话音频驱动'; }
+case_no_audio_supported() { rm "$r/lib/firmware/agdsp.bin"; no_audio; doctor   # only the firmware is missing
+    want verdict=no-audio-mode blockers=none todo=none audio_items=dsp-firmware-missing; says '通话已关闭'; }
+case_no_audio_conflict() {   # what has nothing to do with audio still stops it
+    put "$r/proc/sys/kernel/osrelease" 7.3.8; put "$r/run/mu300/device" f50; no_audio
+    proc "$r" 400 1 smsd /dev/stty_nr1 /usr/sbin/smsd; doctor
+    want verdict=stop blockers=not-u30air,at-port-conflict audio_items=kernel-unsupported no_audio_mode_possible=no; says '通话已关闭'; }
+case_no_audio_offer() { put "$r/proc/sys/kernel/osrelease" 7.3.8; doctor
+    want airsim_no_audio_mode=no verdict=stop blockers=kernel-unsupported no_audio_mode_possible=yes; says '[可选]'; }
 case_clock_ok() { export DOCTOR_NOW=$(date +%s); doctor; want verdict=ready-for-call-test todo=none; }
 case_clock_slow() { export DOCTOR_NOW=$(($(date +%s) + 7200)); doctor; want verdict=action-needed todo=clock-skew; }
 case_clock_garbage() { export DOCTOR_NOW='1; echo 13800138000'; doctor; want clock_offset_seconds=not-compared todo=none; }

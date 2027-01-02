@@ -131,3 +131,20 @@ test('pairing opens only when the device and browser clocks agree within 30 seco
  const stopped=setup({...idle(),device_time:at(0)});stopped.setState({running:false});await pair(stopped);
  assert.equal(stopped.requests.length,0);assert.match(stopped.root.textContent,/服务未就绪/);
 });
+
+test('no-audio mode is stated, blocks dial and answer, keeps hangup, pairing and SMS status',async()=>{
+ const call={id:'mu300-one',state:'incoming'};
+ for(const no_audio of [true,1]){
+  const t=setup({...idle(),no_audio,audio_available:false,calls:{available:true,calls:[call]}});
+  const notice=t.elements.find(x=>x.attrs.role==='note');
+  assert.equal(notice.hidden,false);assert.match(notice.textContent,/无声音模式：通话已关闭/);
+  assert.match(t.root.textContent,/运行中 · 无声音模式/);
+  t.choose(call.id);assert.equal(t.buttons.answer.disabled,true);assert.equal(t.buttons.hangup.disabled,false);
+  await t.buttons.answer.attrs.click();assert.equal(t.requests.length,0);
+  await t.buttons.hangup.attrs.click();assert.deepEqual(t.requests[0].args.slice(0,3),['hangup','',call.id]);
+  t.setState({...idle(),no_audio});await t.poll();t.type('15550001111');
+  assert.equal(t.buttons.dial.disabled,true);assert.match(t.root.textContent,/不能拨打或接听电话/);
+  assert.equal(t.elements.find(x=>x.tag==='button'&&x.textContent==='获取配对码').disabled,false);
+  t.setState(idle());await t.poll();assert.equal(notice.hidden,true);assert.equal(t.buttons.dial.disabled,false);
+ }
+});

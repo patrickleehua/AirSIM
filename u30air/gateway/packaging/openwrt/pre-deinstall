@@ -38,6 +38,7 @@ fi
 for state in /mnt/mu300-disk/extra/.airsim-complete-install /mnt/mu300-disk/extra/.airsim-complete-install-6.18.67; do
  [ -L "$state" ] || rm -rf "$state"
 done
+rm -f /mnt/mu300-disk/extra/airsim/data/no-audio # A new installation starts with the normal checks.
 rm -f /tmp/airsim-start.log /tmp/airsim-stop.log /tmp/airsim-audio-setup.log /tmp/airsim-audio-reserve.log
 for kept in /mnt/mu300-disk/extra/airsim /etc/airsim-power.conf /lib/firmware/agdsp.bin; do
  [ ! -e "$kept" ] || echo "Left on the device: $kept"

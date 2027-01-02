@@ -1681,10 +1681,10 @@ index b2ff8b6..d404e33 100644
  	for _, line := range strings.Split(response, "\n") {
 diff --git a/module/module-agent/mu300.go b/module/module-agent/mu300.go
 new file mode 100644
-index 0000000..ddc880d
+index 0000000..e581248
 --- /dev/null
 +++ b/module/module-agent/mu300.go
-@@ -0,0 +1,450 @@
+@@ -0,0 +1,456 @@
 +package main
 +
 +import (
@@ -1707,6 +1707,9 @@ index 0000000..ddc880d
 +func (p *atPort) mu300Command(command string, timeout time.Duration) (string, error) {
 +	if strings.ContainsAny(command, "\r\n\x00") || !strings.HasPrefix(command, "AT") {
 +		return "", errors.New("invalid MU300 AT command")
++	}
++	if err := mu300CallsOffCommand(command); err != nil {
++		return "", err
 +	}
 +	seconds := int(timeout.Seconds())
 +	if seconds < 1 {
@@ -1846,6 +1849,9 @@ index 0000000..ddc880d
 +}
 +
 +func (a *agent) mu300DialFor(owner, raw, operation, simAccount string) (result map[string]any, err error) {
++	if err := mu300CallsOff(); err != nil {
++		return nil, err
++	}
 +	number := normalizeDialNumber(raw)
 +	if number == "" || len(number) > 82 {
 +		return nil, errors.New("号码为空、过长或包含非法字符")
@@ -2973,10 +2979,10 @@ index 0000000..ab780d5
 +}
 diff --git a/module/module-agent/mu300_calls.go b/module/module-agent/mu300_calls.go
 new file mode 100644
-index 0000000..20f1962
+index 0000000..ae04bff
 --- /dev/null
 +++ b/module/module-agent/mu300_calls.go
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,454 @@
 +package main
 +
 +import (
@@ -3291,6 +3297,11 @@ index 0000000..20f1962
 +	return a.mu300ControlLocked(action, expectedID, digit)
 +}
 +func (a *agent) mu300ControlLocked(action, expectedID, digit string) error {
++	if action != "hangup" && action != "reject" {
++		if err := mu300CallsOff(); err != nil {
++			return err
++		}
++	}
 +	if err := a.mu300ControlSnapshot(); err != nil {
 +		return err
 +	}
@@ -13229,5 +13240,181 @@ index 0000000..4750821
 +	a.mu300RefreshSMS()
 +	if a.mu300SMS.linesUnsaved || a.messages[0].Message.SIMNumber != "15550009999" {
 +		t.Fatal("label was not saved on the next scan")
++	}
++}
+diff --git a/module/module-agent/mu300_no_audio.go b/module/module-agent/mu300_no_audio.go
+new file mode 100644
+index 0000000..666647c
+--- /dev/null
++++ b/module/module-agent/mu300_no_audio.go
+@@ -0,0 +1,33 @@
++package main
++
++import (
++	"errors"
++	"os"
++	"strings"
++)
++
++// The gateway's no-audio mode, set by airsim-mu300d when it starts the Agent.
++// LAN requests are already refused there; this covers cloud commands and every
++// other caller. The text is airsim-mu300d's CallsOffMessage.
++const mu300CallAudioEnvironment = "AIRSIM_MU300_CALL_AUDIO"
++
++var errMU300CallsOff = errors.New("网关处于无声音模式，不能拨打或接听电话；配对、设备状态和短信可以正常使用。")
++
++func mu300CallsOff() error {
++	if os.Getenv(mu300CallAudioEnvironment) == "off" {
++		return errMU300CallsOff
++	}
++	return nil
++}
++
++// Last check before the modem, for raw commands too. Dial and answer are basic
++// commands that can be hidden in a longer line (ATE0D..., AT+X;D...), so only a
++// single extended command passes. CHLD=2 answers a waiting call.
++func mu300CallsOffCommand(command string) error {
++	upper := strings.ToUpper(strings.ReplaceAll(command, " ", ""))
++	if upper == "AT" || upper == "ATH" || (strings.HasPrefix(upper, "AT+") && !strings.Contains(upper, ";") &&
++		!strings.HasPrefix(upper, "AT+CHLD=2")) {
++		return nil
++	}
++	return mu300CallsOff()
++}
+diff --git a/module/module-agent/mu300_no_audio_test.go b/module/module-agent/mu300_no_audio_test.go
+new file mode 100644
+index 0000000..de5796a
+--- /dev/null
++++ b/module/module-agent/mu300_no_audio_test.go
+@@ -0,0 +1,131 @@
++package main
++
++import (
++	"errors"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++)
++
++const mu300TestIncoming = "+CLCC: 1,1,4,0,0,\"15550001111\",129\n"
++
++// Every command a request would send to the modem is recorded.
++func testMU300CallsOff(t *testing.T, calls string) (*agent, *[]string) {
++	t.Setenv(mu300CallAudioEnvironment, "off")
++	sent := []string{}
++	a := testMU300Calls(t, func(command string, _ time.Duration) (string, error) {
++		sent = append(sent, command)
++		switch command {
++		case "AT+CLCC":
++			return calls + "OK", nil
++		case "AT+CHLD=?":
++			return mu300TestCaps, nil
++		case "AT+CHUP":
++			calls = ""
++			return "OK", nil
++		}
++		return "", errors.New("unexpected command " + command)
++	})
++	a.callControlSleep = func(time.Duration) {}
++	return a, &sent
++}
++
++func TestMU300CallsOffRefusesDialAndAnswerBeforeTheModem(t *testing.T) {
++	cloudID := "c87f982a-1750-4f03-9a96-6553e454f522"
++	expires := time.Now().Add(time.Minute).Format(time.RFC3339Nano)
++	call := &cloudCommandCall{CallID: "relay-call", CallUUID: "relay-uuid", Generation: 1, Direction: "incoming"}
++	post := func(handler string, body string) func(*agent) string {
++		return func(a *agent) string {
++			w, r := httptest.NewRecorder(), httptest.NewRequest("POST", "/api/calls/"+handler, strings.NewReader(body))
++			switch handler {
++			case "dial":
++				a.dial(w, r)
++			case "answer":
++				a.answer(w, r)
++			case "dtmf":
++				a.dtmf(w, r)
++			}
++			if w.Code < 400 {
++				t.Errorf("%s accepted: %d", handler, w.Code)
++			}
++			return w.Body.String()
++		}
++	}
++	cloud := func(command cloudDeviceCommand) func(*agent) string {
++		return func(a *agent) string {
++			a.push = nil // Without a registration there is no target to match.
++			command.CommandID, command.ExpiresAt = cloudID, expires
++			result := a.executeCloudCommand(command)
++			if result.Status != "failed" {
++				t.Errorf("cloud %s %s", command.Type, result.Status)
++			}
++			return result.Error
++		}
++	}
++	for name, tc := range map[string]struct {
++		calls string
++		run   func(*agent) string
++	}{
++		"local dial":   {"", post("dial", `{"number":"15550001111","operation_id":"op"}`)},
++		"local answer": {mu300TestIncoming, post("answer", `{}`)},
++		"local dtmf":   {mu300TestActive, post("dtmf", `{"digit":"1"}`)},
++		"cloud dial":   {"", cloud(cloudDeviceCommand{Type: "dial", Number: "15550001111", Call: &cloudCommandCall{Direction: "outgoing"}})},
++		"cloud dtmf":   {mu300TestActive, cloud(cloudDeviceCommand{Type: "dtmf", Number: "1"})},
++		"cloud answer": {mu300TestIncoming, func(a *agent) string {
++			a.cloudCallCurrent = &cloudCallDescriptor{CallID: call.CallID, CallUUID: call.CallUUID, Generation: 1, Direction: "incoming"}
++			return cloud(cloudDeviceCommand{Type: "call_control", Action: "answer", Owner: "iphone", Call: call})(a)
++		}},
++		"cloud socket answer": {mu300TestIncoming, func(a *agent) string {
++			return a.executeIncomingCloudCallAction(cloudCallAction{Action: "answer", CallID: "mu300-any"}, "answer").Error()
++		}},
++		"waiting call": {mu300TestActive + mu300TestWaiting, func(a *agent) string { return a.answerCallForID("").Error() }},
++	} {
++		t.Run(name, func(t *testing.T) {
++			a, sent := testMU300CallsOff(t, tc.calls)
++			if text := tc.run(a); !strings.Contains(text, errMU300CallsOff.Error()) {
++				t.Fatalf("message %q", text)
++			}
++			if len(*sent) != 0 {
++				t.Fatalf("modem received %q", *sent)
++			}
++			if _, exists, err := a.mu300Operations.lookup("local", "op"); exists || err != nil {
++				t.Fatal("refused dial left a receipt", err)
++			}
++		})
++	}
++}
++
++func TestMU300CallsOffStillEndsAnIncomingCall(t *testing.T) {
++	for _, action := range []string{"reject", "hangup"} {
++		a, sent := testMU300CallsOff(t, mu300TestIncoming)
++		if err := a.mu300Control(action, "", ""); err != nil {
++			t.Fatal(action, err)
++		}
++		if !strings.Contains(strings.Join(*sent, " "), "AT+CHUP") {
++			t.Fatalf("%s sent %q", action, *sent)
++		}
++	}
++}
++
++// The last check also covers raw commands, where dialing can hide in a line.
++func TestMU300CallsOffFiltersTheModemPort(t *testing.T) {
++	t.Setenv(mu300CallAudioEnvironment, "off")
++	for _, command := range []string{"ATD123;", "AT D123;", "ATA", "ATDL", "ATE0D123;", "ATS0=1", "AT+CSQ;D123;", "AT+CHLD=2", "AT+CHLD=21", "AT^ANY"} {
++		if _, err := newATPort("mu300-atd").command(command, time.Second); !errors.Is(err, errMU300CallsOff) {
++			t.Errorf("%s: %v", command, err)
++		}
++	}
++	if mu300CallsOffCommand("atd123;") == nil {
++		t.Error("lower case dial accepted")
++	}
++	for _, command := range []string{"AT", "ATH", "AT+CHUP", "AT+CLCC", "AT+CHLD=?", "AT+CHLD=0", "AT+CHLD=11", "AT+CNUM"} {
++		if err := mu300CallsOffCommand(command); err != nil {
++			t.Errorf("%s: %v", command, err)
++		}
++	}
++	t.Setenv(mu300CallAudioEnvironment, "")
++	if mu300CallsOffCommand("ATD123;") != nil || mu300CallsOff() != nil {
++		t.Fatal("calls refused in normal mode")
 +	}
 +}

@@ -227,6 +227,32 @@ fi
         self.assertNotEqual(self.run_setup('--resume', PREPARE_FAIL='1').returncode, 0)
         self.assertEqual(self.status(), 'failed')
 
+    def test_no_audio_mode_ends_only_when_audio_is_in_place(self):
+        marker = self.write('/mnt/mu300-disk/extra/airsim/data/no-audio', '')
+        # Nothing runs at boot, and a failed installation keeps the mode.
+        self.assertEqual(self.run_setup('--resume').returncode, 0)
+        self.assertFalse(self.state.exists())
+        self.assertNotEqual(self.run_setup(STAGE_FAIL='1').returncode, 0)
+        self.assertTrue(marker.exists())
+        self.assertNotIn('airsim ', (self.root / 'events').read_text())
+        self.assertEqual(self.run_setup().returncode, 0)
+        self.assertEqual(self.status(), 'reboot_required')
+        self.assertFalse(marker.exists())
+        self.assertIn('airsim stop\n', (self.root / 'events').read_text())
+
+    def test_no_audio_service_start_touches_no_hardware(self):
+        self.write('/mnt/mu300-disk/extra/airsim/data/no-audio', '')
+        self.firmware.unlink()
+        source = self.redirect((ROOT / 'packaging/openwrt/root/usr/lib/airsim/prepare').read_text())
+        source = re.sub(r'^ export PATH=.*$', ' export PATH="' + str(self.root / 'mock') + ':$PATH"', source, flags=re.M)
+        self.write('/prepare', source)
+        self.assertNotEqual(subprocess.run(['sh', str(self.root / 'prepare')], env=self.env, capture_output=True).returncode, 0)
+        for tool in ('mu300-at', 'mu300-voice', 'mu300-audio-dsp', 'amixer', 'aplay', 'arecord'):
+            self.write('/mock/' + tool, '#!/bin/sh\necho "' + tool + ' $*" >> "$EVENT_LOG"\n', True)
+        result = subprocess.run(['sh', str(self.root / 'prepare')], env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'events').read_text(), '')
+
     def test_existing_matched_install_is_reused_without_download_or_stage(self):
         self.assertEqual(self.run_setup().returncode, 0)
         self.next_boot()
@@ -256,7 +282,7 @@ fi
 
 class Profile(Setup):
     # Run just profile cases rather than inheriting setup workflow test methods.
-    def profile(self, kernel='5.4.254-gb50db5b6224c', calls='OK', config='CONFIG_FIXTURE=y\n'):
+    def profile(self, kernel='5.4.254-gb50db5b6224c', calls='OK', config='CONFIG_FIXTURE=y\n', args=(), device=None, arch='aarch64', ubus='exit 1', media='exit 1'):
         source = (ROOT / 'packaging/openwrt/audio-preflight').read_text()
         source = source.replace('1057cb97e0d2d7f26816e8bf7841faac1153833a01d4893cdc196b75ae6356b3', sha(b'CONFIG_FIXTURE=y\n'))
         if kernel == '6.18.67':
@@ -274,12 +300,14 @@ class Profile(Setup):
         self.write('/proc/config.gz', gzip.compress(config.encode()))
         self.write('/proc/mounts', 'disk ' + str(self.root / 'mnt/mu300-disk') + ' ext4 rw 0 0\n')
         for name, body in {
-            'id': 'echo 0', 'uname': '[ "$1" != -m ] || { echo aarch64; exit; }; echo "$KERNEL"',
-            'mu300-at': 'printf "%s\\n" "$CALLS"', 'pidof': 'exit 1',
-            'ubus': 'exit 1', 'jsonfilter': 'exit 1', 'timeout': 'exit 0',
+            'id': 'echo 0', 'uname': '[ "$1" != -m ] || { echo ' + arch + '; exit; }; echo "$KERNEL"',
+            'mu300-at': 'printf "%s\\n" "$CALLS"', 'pidof': media,
+            'ubus': ubus, 'jsonfilter': 'exit 1', 'timeout': 'exit 0',
         }.items():
             self.write('/mock/' + name, '#!/bin/sh\n' + body + '\n', True)
-        return subprocess.run(['sh', str(self.root / 'preflight')], capture_output=True, text=True,
+        if device:
+            self.write('/opt/mu300/bin/mu300-device', '#!/bin/sh\necho ' + device + '\n', True)
+        return subprocess.run(['sh', str(self.root / 'preflight'), *args], capture_output=True, text=True,
                               env=dict(self.env, KERNEL=kernel, CALLS=calls, PATH=str(self.root / 'mock') + ':' + os.environ['PATH']))
 
     def test_profile_rejects_unbuilt_kernel_configuration_and_busy_call(self):
@@ -290,10 +318,36 @@ class Profile(Setup):
         self.assertNotEqual(self.profile(calls='+CLCC: fixture\nOK').returncode, 0)
         self.assertNotEqual(self.profile(calls='ERROR').returncode, 0)
 
+    def test_no_audio_profile_skips_only_audio_checks(self):
+        marker = self.root / 'mnt/mu300-disk/extra/airsim/data/no-audio'
+        mode = dict(args=('--without-audio',))
+        self.write('/opt/mu300/bin/mu300-device', '#!/bin/sh\necho u30air\n', True)
+        package = dict(args=('0.1.0-r2', '0.1.0-r1'))  # as apk calls the package scripts
+        for changed in (dict(kernel='7.3.8'), dict(config='CONFIG_DIFFERENT=y\n'), dict(media='echo 1')):
+            result = self.profile(**changed, **mode)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Call audio was not checked', result.stdout)
+            self.assertNotEqual(self.profile(**changed).returncode, 0)
+            self.assertNotEqual(self.profile(**changed, **package).returncode, 0)
+        self.write(str(marker.relative_to(self.root)), '')
+        self.assertEqual(self.profile(kernel='7.3.8', **package).returncode, 0)
+        # Asking whether audio is supported ignores the mode.
+        self.assertNotEqual(self.profile(kernel='7.3.8').returncode, 0)
+        for refused, reason in ((dict(arch='armv7l'), 'aarch64'),
+                                (dict(calls='ERROR'), 'call state'), (dict(calls='+CLCC: fixture\nOK'), 'call state'),
+                                (dict(ubus='[ "$1" = list ] && echo mu300dash'), 'SMS task'),
+                                (dict(device='f50'), 'U30 Air')):
+            result = self.profile(kernel='7.3.8', **refused, **mode)
+            self.assertNotEqual(result.returncode, 0, refused)
+            self.assertIn(reason, result.stderr)
+        (self.root / 'opt/mu300/bin/mu300-device').unlink()
+        self.assertNotEqual(self.profile(**mode).returncode, 0)
+
 
 if __name__ == '__main__':
     # Profile shares fixtures, not the inherited workflow tests.
     suite = unittest.TestSuite([unittest.defaultTestLoader.loadTestsFromTestCase(Setup),
-                               Profile('test_profile_rejects_unbuilt_kernel_configuration_and_busy_call')])
+                               Profile('test_profile_rejects_unbuilt_kernel_configuration_and_busy_call'),
+                               Profile('test_no_audio_profile_skips_only_audio_checks')])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     raise SystemExit(not result.wasSuccessful())

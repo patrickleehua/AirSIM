@@ -13,6 +13,7 @@ BUNDLE=/usr/lib/airsim/deps/airsim-audio-0.1.0-r16.tar.gz
 BUNDLE_SHA=5af9b2dd888905b453b61273668736c24e1dd67b821d5fdb5a59c807a0134af3
 FW=/lib/firmware/agdsp.bin
 FW_SHA=378ceea78dbf013e10625e71efd6fab487d727e371884ae8daf078da2828b937
+NO_AUDIO=/mnt/mu300-disk/extra/airsim/data/no-audio
 fail() { echo "AirSIM audio setup: $*" >&2; exit 1; }
 state() {
  printf '%s\n' "$1" > "$STATE/status.new"
@@ -26,10 +27,13 @@ case ${1:---status} in
   while [ "$n" -lt 15 ]; do
    payload=$(wget -q -T 2 -O - http://127.0.0.1:7581/status 2>/dev/null || true)
    actual=$(printf '%s' "$payload" | jsonfilter -e '@.version' 2>/dev/null || true)
-   available=$(printf '%s' "$payload" | jsonfilter -e '@.audio_available' 2>/dev/null || true)
+   ready=@.audio_available
+   [ ! -e "$NO_AUDIO" ] || ready=@.no_audio
+   available=$(printf '%s' "$payload" | jsonfilter -e "$ready" 2>/dev/null || true)
    agent=$(printf '%s' "$payload" | jsonfilter -e '@.agent.reachable' 2>/dev/null || true)
    if [ "$actual" = "$expected" ] && [ "$available" = true ] && [ "$agent" = true ]; then
-    echo 'Installed bridge, Agent and audio dependency checks passed.'
+    if [ -e "$NO_AUDIO" ]; then echo 'Installed bridge and Agent checks passed. No-audio mode: calls are off.'
+    else echo 'Installed bridge, Agent and audio dependency checks passed.'; fi
     exit 0
    fi
    n=$((n + 1)); sleep 1
@@ -45,6 +49,8 @@ case $# in
     FW_SUPPLIED=$3 ;;
  *) fail 'Usage: audio-setup --install [--firmware FILE]' ;;
 esac
+# In no-audio mode nothing prepares audio at boot.
+if [ "$mode" = --resume ] && [ -e "$NO_AUDIO" ]; then exit 0; fi
 # A 5.4 pending reboot must never initialize a different kernel.
 if [ "$is618" = 1 ] && [ "$mode" = --resume ]; then exit 0; fi
 if ! /usr/lib/airsim/audio-preflight; then
@@ -76,6 +82,14 @@ cleanup() {
  rmdir "$STATE/lock"
 }
 trap cleanup EXIT
+# Audio is in place, so the owner's no-audio choice ends. The service runs with
+# calls off until it is started again.
+leave_no_audio() {
+ [ -e "$NO_AUDIO" ] || return 0
+ /etc/init.d/airsim stop >/dev/null 2>&1 || true
+ rm -f "$NO_AUDIO"
+ echo 'No-audio mode ended.'
+}
 # Our preparation stops the device's voice service; uninstall starts it again.
 note_voice() {
  if [ -x /etc/init.d/mu300-voice ] && /etc/init.d/mu300-voice running >/dev/null 2>&1; then touch /run/airsim-voice-stopped; fi
@@ -110,6 +124,7 @@ if [ "$is618" = 1 ]; then
  state preparing
  /usr/lib/airsim/prepare-618
  state ready
+ leave_no_audio
  /etc/init.d/airsim enable
  echo '6.18.67 DSP preparation passed. No kernel or boot selection was changed.'
  exit 0
@@ -149,12 +164,14 @@ if [ "$mode" = --install ]; then
   sync
   rm -f "$STATE/staging"
   state reboot_required
+  leave_no_audio
   echo 'Audio installed. Restart into OpenWrt once; setup will resume automatically. Not ready for calls yet.'
   exit 0
  fi
 fi
 if [ -f "$STATE/staged-boot" ] && [ "$(cat "$STATE/staged-boot")" = "$boot_id" ]; then
  state reboot_required
+ leave_no_audio
  /etc/init.d/airsim-audio-setup enable
  echo 'Restart into OpenWrt once to activate the matching audio modules.'
  exit 0
@@ -166,6 +183,7 @@ state preparing
 note_voice
 /etc/airsim/prepare.local
 state ready
+leave_no_audio
 /etc/init.d/airsim enable
 if [ "$mode" = --resume ] && [ "$(uci -q get airsim.main.enabled)" = 1 ]; then
  /etc/init.d/airsim start

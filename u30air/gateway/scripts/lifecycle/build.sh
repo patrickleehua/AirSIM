@@ -78,7 +78,9 @@ case "$1" in
  --manage) cat > /dev/null; echo '{"ok":true}'; exit 0 ;;
 esac
 mkdir -p /tmp/status
-printf '{"version":"%s","audio_available":true,"agent":{"reachable":true},"audio":{"active":false},"call_active":false}' "$(cat /usr/lib/airsim/VERSION)" > /tmp/status/status
+audio='"no_audio":false,"audio_available":true'
+[ ! -e /mnt/mu300-disk/extra/airsim/data/no-audio ] || audio='"no_audio":true,"audio_available":false'
+printf '{"version":"%s",'"$audio"',"agent":{"reachable":true},"audio":{"active":false},"call_active":false}' "$(cat /usr/lib/airsim/VERSION)" > /tmp/status/status
 exec uhttpd -f -p 127.0.0.1:7581 -h /tmp/status
 BRIDGE
  for c in amixer aplay arecord; do printf '#!/bin/sh\nexit 0\n' > $L/bin/$c; done

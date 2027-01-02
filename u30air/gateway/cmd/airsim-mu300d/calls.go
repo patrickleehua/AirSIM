@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"airsim.local/mu300/internal/gateway"
 )
 
 type uiCall struct {
@@ -107,6 +109,10 @@ func (d *daemon) callAction(w http.ResponseWriter, r *http.Request) {
 		payload["call_id"] = input.CallID
 	default:
 		write(w, 200, map[string]any{"error": "不支持的通话操作"})
+		return
+	}
+	if d.noAudio && input.Action != "hangup" {
+		write(w, 200, map[string]any{"error": gateway.CallsOffMessage})
 		return
 	}
 	if !d.callMu.TryLock() {
