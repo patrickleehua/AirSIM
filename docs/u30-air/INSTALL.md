@@ -14,15 +14,17 @@
 ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < doctor.sh | tee 安装前.txt
 ```
 
-看最后的 `verdict` 和 `blockers`：
+看最后的 `verdict`、`blockers` 和 `todo`，从上往下找第一条符合的：
 
-| 结果 | 走哪条路 |
+| 结果 | 怎么做 |
 |---|---|
-| 没有 `blockers`，或只有 `audio-modules-missing`、`dsp-memory-not-reserved`、`dsp-firmware-missing`、`sound-card-missing` | 第 2 步，再做 **3A 完整安装** |
-| 内核或内核配置不匹配，同时显示 `no_audio_mode_possible=yes` | 第 2 步，再做 **3B 无声音模式**，先测配对和短信。不要为此自行换内核 |
-| 其他情况 | 停止，把输出发给维护者 |
+| `todo` 里有 `mu300-disk-not-mounted`、`at-broker-not-running`、`low-space`、`tools-missing`、`tcp-table-unreadable`、`run-as-root`、`pcm-in-use` 或 `clock-skew` | **先停下**，按输出里的中文说明处理，再检查一次 |
+| `verdict=stop`，`blockers` 全部以 `kernel-` 开头，并且 `no_audio_mode_possible=yes` | 第 2 步，再做 **3B 无声音模式**。不要为此自行换内核 |
+| `verdict=stop`，其他情况 | 停止，把输出发给维护者 |
+| `todo` 里有 `dsp-profiles-missing` | 先走 **3B**，并告诉维护者：6.18 内核还缺三个参数文件 |
+| `verdict=ready-for-call-test`；或 `action-needed`，且 `todo` 只有 `audio-modules-missing`、`dsp-memory-not-reserved`、`dsp-firmware-missing`、`sound-card-missing` | 第 2 步，再做 **3A 完整安装** |
 
-`clock-skew` 表示路由器时间不准，要先校时，否则无法配对。
+`clock-skew` 表示路由器时间不准，不校时就无法配对。
 
 ## 2. 安装软件包
 
@@ -48,22 +50,33 @@ ssh root@192.168.78.1 'apk add --allow-untrusted --no-network /tmp/luci-app-airs
    ```
 
    文件与固定的 SHA-256 不符时会被拒绝，系统不变。
-2. 重启一次，断网几分钟：`ssh root@192.168.78.1 reboot`
-3. 重启后等两分钟，再检查一次，应为 `ready-for-call-test`：
+   已有固件时不需要这一步，安装时会自动准备。
+2. 看上一条命令的输出。有 `Restart into OpenWrt once` 时重启一次，断网几分钟；没有就跳过（6.18 内核不需要）：
+
+   ```sh
+   ssh root@192.168.78.1 reboot
+   ```
+
+   第一次启动声音时，路由器有可能意外重启。程序只试一次，不会反复重启，见“装完后连不上路由器”。
+3. 等三分钟，打开 LuCI →“服务”→“AirSIM”→“设备概览”，点“启动服务”。声音要等服务启动后才完全就绪。
+4. 再检查一次，应为 `ready-for-call-test`：
 
    ```sh
    ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < doctor.sh | tee 安装后.txt
    ```
 
+每次开机后的十分钟内不要直接断电。那会被当成启动失败，声音停用，要运行 `/usr/lib/airsim/activate` 才恢复。正常重启没有影响。
+
 ## 3B. 无声音模式（内核不匹配或没有固件）
 
 ```sh
 ssh root@192.168.78.1 '/usr/lib/airsim/activate --without-audio'
+ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < doctor.sh | tee 安装后.txt
 ```
 
-可以测试配对、状态和短信。拨号和接听会被拒绝。不装驱动，不需要重启，不影响原厂语音服务。
+应为 `no-audio-mode`。可以测试配对、状态和短信，拨号和接听会被拒绝。不装驱动，不需要重启，原厂语音服务照常运行。
 
-以后条件满足了，运行 `/usr/lib/airsim/activate` 并按 3A 继续。
+以后条件满足了，运行 `/usr/lib/airsim/activate` 并按 3A 第 2 步继续。声音就绪前一直是无声音模式，失败也会回到这里。
 
 ## 4. 检查网络没有受影响
 
@@ -101,6 +114,37 @@ ssh root@192.168.78.1 'apk del luci-app-airsim && reboot'
 ```
 
 会恢复原来的音频工具、启动项和语音服务。保留配对数据、改过的设置和你提供的固件。
+
+最好先挂断电话。卸载时会先挂断 AirSIM 自己的通话；看到 `STILL CONNECTED` 表示电话还通着，可能继续计费，用这条命令挂断所有通话：
+
+```sh
+ssh root@192.168.78.1 'mu300-at AT+CHUP'
+```
+
+## 装完后连不上路由器
+
+1. 先等五分钟，再重新连接它的 Wi-Fi，或用 USB 线连接电脑，试 `ssh root@192.168.78.1`。
+2. 能连上：先运行第 1 步的检查。看到 `audio-start-interrupted`，就是启动声音时重启过，声音已自动停用。不要重试，改用 3B 或卸载，并把输出发给维护者。
+3. 连不上：用 USB 线连接电脑。电脑需要有 `adb`，没有时先运行 `brew install android-platform-tools`。
+
+   ```sh
+   adb devices
+   ```
+
+   - 设备名以 `MU300LINUX-` 开头：还在 OpenWrt，只是网络不通。运行下面的命令停用 AirSIM 并重启。
+
+     ```sh
+     adb shell 'apk del luci-app-airsim; reboot'
+     ```
+
+   - 其他设备名：已退回安卓。连续几次没能启动完就会这样，OpenWrt 里的数据还在。运行下面的命令切回，然后从第 1 条重新开始。
+
+     ```sh
+     adb shell 'su -c mu300-linux'
+     ```
+
+     提示找不到 `mu300-linux` 时，说明安卓里没有 mu300-linux 的切换模块，按你安装 mu300-linux 时的说明操作。
+4. 仍然不行就停下，联系维护者。不要重新刷机。
 
 ## 出问题时发回什么
 

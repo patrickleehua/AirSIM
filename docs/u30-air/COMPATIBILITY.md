@@ -135,6 +135,11 @@ ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < u30air/scripts/doctor.sh
 | `dsp-memory-not-reserved` | 重启一次再检查 | 重启 |
 | `dsp-firmware-missing` | 你提供有权使用的 `agdsp.bin`，核对后安装 | 提供文件并写入 `/lib/firmware` |
 | `dsp-profiles-missing` | 从你自己的 U30 Air 安卓系统取 XML 并转换 | 读取安卓分区并写入 `/lib/firmware` |
+| `audio-start-interrupted` | 上次启动声音时路由器重启或断电，声音已停用。不要反复重试，先发回检查结果 | 再试一次 |
+| `audio-setup-failed`、`audio-setup-not-ready` | 运行 `/usr/lib/airsim/activate`，看它显示的原因 | 启动 DSP |
+| `audio-setup-preparing` | 等两分钟再检查；一直不变就重启一次 | 重启 |
+| `audio-restart-needed` | 重启一次 | 重启 |
+| `airsim-not-running` | 在 LuCI 的 AirSIM 页面启动服务 | — |
 | `sound-card-missing` | 前几项完成后启动音频准备程序 | 启动 DSP |
 | `pcm-in-use` | 等通话结束再安装或升级 | — |
 | `clock-skew` | 先让路由器校时再配对。两端相差超过 30 秒时所有请求都会被拒绝 | 修改系统时间或 NTP 设置 |
