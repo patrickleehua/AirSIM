@@ -2,6 +2,8 @@
 # iOS client <-> U30 Air gateway contract, simulated on this computer only.
 #   run.sh           everything must pass; there are no known gaps
 #   run.sh --update  rewrite fixtures/ios-client.json from the iOS sources
+# MU300_LINUX_SRC=DIR, a clone of dikeckaan/mu300-linux, also runs the SMS tests
+# in OpenWrt (Docker) with that system's own AT service and awk.
 # Nothing is written to iOS/, module/ or u30air/gateway/: tests are overlaid.
 set -eu
 PROTOCOL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -36,12 +38,21 @@ else
   git -C "$TMP/agent" apply "$GATEWAY/patches/AirSIM-mu300.patch"
 fi
 AGENT=$TMP/agent/module/module-agent
-cp "$PROTOCOL_DIR/agent/protocol_agent_test.go" "$AGENT/"
+cp "$PROTOCOL_DIR"/agent/*.go "$AGENT/"
 PROTOCOL_AGENT_TEST=$TMP/agent.test
 export PROTOCOL_AGENT_TEST
 STATUS=0
 (cd "$AGENT" && go test -c -o "$PROTOCOL_AGENT_TEST" .)
 (cd "$AGENT" && "$PROTOCOL_AGENT_TEST" -test.v -test.run '^TestProtocol') || STATUS=1
+if [ -n "${MU300_LINUX_SRC:-}" ]; then
+  # aarch64_generic-25.12.6, the image u30air/scripts/test.sh uses
+  OPENWRT_IMAGE=openwrt/rootfs@sha256:22f13387da208c0fb4150c41f3ec12e34cc5994a0717a49e50aa9f9ae6cb5e7b
+  git -C "$MU300_LINUX_SRC" show 833616a6c03a7c0245300c5946d98ec98b09bb94:rootfs/overlay/opt/mu300/lib/sms-pdu.awk >"$TMP/old.awk"
+  (cd "$AGENT" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o "$TMP/agent-linux.test" .)
+  docker run --rm --network none --cpus 2 -v "$TMP:/work:ro" -v "$PROTOCOL_DIR:/protocol:ro" \
+    -v "$MU300_LINUX_SRC/rootfs/overlay/opt/mu300:/router:ro" -e PROTOCOL_DIR=/protocol -e PROTOCOL_ROUTER=/router \
+    -e PROTOCOL_OLD_CODEC=/work/old.awk "$OPENWRT_IMAGE" /work/agent-linux.test -test.v -test.run '^TestProtocol.*(SMSRead|SMSLength|Emoji|ATService)' || STATUS=1
+fi
 
 cat >"$TMP/overlay.json" <<JSON
 {"Replace": {

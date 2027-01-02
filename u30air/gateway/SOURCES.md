@@ -12,7 +12,9 @@ R27 SMS compatibility contracts (2026-11-24): independently implemented
 reader for `sprd-linux-devs/e5-linux@fb2d3fefaffe95eba9216d874b40bcd2a523701e`
 `openwrt/overlay/usr/libexec/e5-sms-receive` JSON inbox v1; hash-pinned optional
 runtime use of already-installed `sms`, `mu300-at` and `sms-pdu.awk` from
-`dikeckaan/mu300-linux@833616a6c03a7c0245300c5946d98ec98b09bb94`.
+`dikeckaan/mu300-linux@833616a6c03a7c0245300c5946d98ec98b09bb94`; `sms-pdu.awk`
+also as changed by `5692a2c4` (emoji, reviewed 2027-01-02). That version is copied
+with its MIT licence to `u30air/tests/protocol/fixtures/` for tests only.
 These firmware sources/binaries are not newly vendored or installed by this change.
 Authors retain their notices/licenses. See `docs/SMS_COMPAT_SNAPSHOT.md` for exact
 hashes, source links, supported layouts and untested hardware boundaries.

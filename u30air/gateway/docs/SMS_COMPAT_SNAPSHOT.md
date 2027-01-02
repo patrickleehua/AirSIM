@@ -85,20 +85,22 @@ Agent 复用原生格式解析器及其 delivery_id 算法；captured_at 不参�
 无执行权限、为断开的链接或执行失败，也不会换另一工具重新提交。
 
 仅当该路径不存在时，检查设备已有的 `/opt/mu300/bin/sms` 及其依赖。以下三份文件
-必须与 [dikeckaan/mu300-linux 固定提交](https://github.com/dikeckaan/mu300-linux/tree/833616a6c03a7c0245300c5946d98ec98b09bb94/rootfs/overlay/opt/mu300)
-完全匹配；不下载或覆盖系统文件：
+必须与已核对的版本，即 [dikeckaan/mu300-linux 固定提交](https://github.com/dikeckaan/mu300-linux/tree/833616a6c03a7c0245300c5946d98ec98b09bb94/rootfs/overlay/opt/mu300)
+完全匹配；`sms-pdu.awk` 另接受提交 `5692a2c4`（2027-01-02 核对：只改 UCS-2 与 UTF-16 代理对的
+编解码，emoji 收发正确，其余编码、分组和接口不变）。不下载或覆盖系统文件：
 
 | 文件 | SHA-256 |
 | --- | --- |
 | `bin/sms` | `bdd3fe96ab4abf1927b7a9d17609426948dbe7904b33694b009b6c452ed82394` |
 | `bin/mu300-at` | `de903956c3e86b4d88281bba2d4c985cad7832b85117710b715d6633f79f819d` |
 | `lib/sms-pdu.awk` | `50f3e461a1c3bae04d528376a381843f8d775f6bb5aa20c7395385147759059b` |
+| `lib/sms-pdu.awk`（`5692a2c4`） | `937ccb6e5981d740ab63ecb43e9d323a95602a1f67736f228fe0ecf77a475fd2` |
 
 文件须归 Agent 用户拥有且不可被其他用户写入；可执行文件须可执行。备用路径还需
 单 broker 的命令 FIFO、有效 owner/pid 与对应进程，拒绝切卡/状态不明和 dual-radio
 freeze 布局。现有通话空闲检查、发送事务、防重复提交与未知结果栅栏继续生效。
 
-备用工具只调用一次 `send --stdin`，支持正文内部换行。该上游 shell 工具会去除末尾换行，
+备用工具只用于单条短信；长短信见 [短信说明](AIRSIM_SMS.md)。备用工具只调用一次 `send --stdin`，支持正文内部换行。该上游 shell 工具会去除末尾换行，
 因此兼容路径在提交前拒绝以换行结尾的正文，避免静默改写内容。清除继承的 MU300 覆盖变量，固定
 依赖和命令路径；把工具的直接设备后备地址设为不可创建的 `/proc` 路径，即使 broker
 在预检后消失也不能直接打开 tty。退出失败、超时、无完整回执均不自动重发。

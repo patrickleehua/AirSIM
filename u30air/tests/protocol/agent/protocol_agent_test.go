@@ -103,7 +103,14 @@ func protocolAgent(t *testing.T) (*agent, *protocolModem) {
 		m.sms++
 		return "sent (1)", nil
 	}
+	b.runLong = func(requests []string, _ func()) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.sms += len(requests)
+		return nil
+	}
 	a := testMU300Calls(t, m.at)
+	a.mu300SIMRoot = activeSlotFixture(t, "0")
 	a.at, a.started, a.mu300SMS = newATPort("mu300-atd"), time.Now(), b
 	a.smsNotices, a.eventChanged, a.callChanged = make(chan smsStorageRef, 4), make(chan struct{}), make(chan struct{})
 	a.push = newPushManager(filepath.Join(dir, "push.json"))
