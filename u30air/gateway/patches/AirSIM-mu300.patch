@@ -607,7 +607,7 @@ index 0000000..9372fcc
 +	}
 +}
 diff --git a/module/module-agent/cloud_call.go b/module/module-agent/cloud_call.go
-index 0357f2d..618482f 100644
+index 0357f2d..f817b03 100644
 --- a/module/module-agent/cloud_call.go
 +++ b/module/module-agent/cloud_call.go
 @@ -22,6 +22,8 @@ import (
@@ -877,7 +877,7 @@ index 0357f2d..618482f 100644
  				return true
  			case "end":
 +				if a.profile.Name == "mu300-openwrt" {
-+					if err := a.mu300Control("hangup", descriptor.CallID, ""); err != nil {
++					if err := a.mu300Control("hangup", descriptor.mu300CallID(), ""); err != nil {
 +						_ = socket.WriteText(cloudStatusForAction("action_error", err.Error(), descriptor, control))
 +						continue
 +					}
@@ -1093,7 +1093,7 @@ index 0357f2d..618482f 100644
  	switch {
  	case len(payload) < 126:
 diff --git a/module/module-agent/cloud_command.go b/module/module-agent/cloud_command.go
-index f3de002..0c0cf0f 100644
+index f3de002..4a5af3b 100644
 --- a/module/module-agent/cloud_command.go
 +++ b/module/module-agent/cloud_command.go
 @@ -34,6 +34,7 @@ type cloudDeviceCommand struct {
@@ -1119,7 +1119,7 @@ index f3de002..0c0cf0f 100644
  		if err != nil {
  			result.Status, result.Error = "failed", err.Error()
  			break
-@@ -271,14 +278,16 @@ func (a *agent) executeCloudCommandFor(command cloudDeviceCommand, origin *pushR
+@@ -271,27 +278,34 @@ func (a *agent) executeCloudCommandFor(command cloudDeviceCommand, origin *pushR
  			result.Status, result.Error = "failed", "公网呼出媒体凭据缺失"
  			break
  		}
@@ -1138,7 +1138,27 @@ index f3de002..0c0cf0f 100644
  		if err != nil {
  			result.Status, result.Error = "failed", err.Error()
  			break
-@@ -326,7 +335,9 @@ func (a *agent) executeCloudCommandFor(command cloudDeviceCommand, origin *pushR
+ 		}
+ 		result.Result = map[string]any{"sent": true, "segments": segments}
+ 	case "dtmf":
++		callID := ""
+ 		if command.Call != nil || command.TargetAgentID != "" {
+-			if _, err := a.validateCloudCallCommand(command); err != nil {
++			descriptor, err := a.validateCloudCallCommand(command)
++			if err != nil {
+ 				result.Status, result.Error = "failed", err.Error()
+ 				break
+ 			}
++			if a.profile.Name == "mu300-openwrt" {
++				callID = descriptor.mu300CallID()
++			}
+ 		}
+-		if err := a.sendDTMFDigit(command.Number); err != nil {
++		if err := a.sendDTMFDigitForCall(command.Number, callID); err != nil {
+ 			result.Status, result.Error = "failed", err.Error()
+ 			break
+ 		}
+@@ -326,7 +340,9 @@ func (a *agent) executeCloudCommandFor(command cloudDeviceCommand, origin *pushR
  				result.Result = map[string]any{"ended": true, "android_confirmed": true}
  				a.retireCloudCallDescriptor(descriptor)
  				if a.push != nil {
@@ -1149,7 +1169,16 @@ index f3de002..0c0cf0f 100644
  				}
  			default:
  				result.Status, result.Error = "failed", "不支持的公网通话控制动作"
-@@ -350,7 +361,9 @@ func (a *agent) executeCloudCommandFor(command cloudDeviceCommand, origin *pushR
+@@ -336,7 +352,7 @@ func (a *agent) executeCloudCommandFor(command cloudDeviceCommand, origin *pushR
+ 		switch command.Action {
+ 		case "end", "reject", "rescue_hangup":
+ 			a.debug.add("cloud-call-control", "modem_executing", "执行挂断并确认基带状态", "ATH（失败时回退 AT+CHUP）→ AT+CLCC", fields)
+-			attempts, lastCLCC, hangupErr := a.hangupCallConfirmed()
++			attempts, lastCLCC, hangupErr := a.cloudHangupConfirmed(descriptor)
+ 			if hangupErr != nil {
+ 				result.Status, result.Error = "failed", hangupErr.Error()
+ 				a.debug.add("cloud-call-control", "failed", "独立通道挂断未获 CLCC 确认", hangupErr.Error(), fields)
+@@ -350,10 +366,12 @@ func (a *agent) executeCloudCommandFor(command cloudDeviceCommand, origin *pushR
  			a.debug.add("cloud-call-control", "completed", "独立通道挂断已由 CLCC 确认", lastCLCC, fields)
  			a.retireCloudCallDescriptor(descriptor)
  			if a.push != nil {
@@ -1159,7 +1188,11 @@ index f3de002..0c0cf0f 100644
 +				}()
  			}
  		case "answer":
- 			if err := a.answerCall(); err != nil {
+-			if err := a.answerCall(); err != nil {
++			if err := a.cloudAnswer(descriptor); err != nil {
+ 				result.Status, result.Error = "failed", err.Error()
+ 				break
+ 			}
 diff --git a/module/module-agent/cloud_pcm_buffer.go b/module/module-agent/cloud_pcm_buffer.go
 index 91cd95f..5d1cecc 100644
 --- a/module/module-agent/cloud_pcm_buffer.go
@@ -4457,6 +4490,103 @@ index 0000000..1a8692a
 +	}
 +	if a.mu300CloudCallState(d) != "alerting" {
 +		t.Fatal("legacy fallback changed call")
++	}
++}
+diff --git a/module/module-agent/mu300_cloud_target.go b/module/module-agent/mu300_cloud_target.go
+new file mode 100644
+index 0000000..a3df47f
+--- /dev/null
++++ b/module/module-agent/mu300_cloud_target.go
+@@ -0,0 +1,30 @@
++package main
++
++// A Relay command names one call, while the modem may already carry another:
++// the previous caller hung up and someone else rings. Every MU300 action is
++// therefore bound to the modem call behind the Relay call. An outgoing Relay
++// call has its own ID, and only the dial receipt links it to the modem call.
++func (d cloudCallDescriptor) mu300CallID() string {
++	id := d.CallID
++	if d.Direction == "outgoing" {
++		id = d.LocalCallID
++	}
++	if id == "" {
++		return "unknown" // an empty ID would mean "the only call there is"
++	}
++	return id
++}
++
++func (a *agent) cloudHangupConfirmed(d cloudCallDescriptor) (int, string, error) {
++	if a.profile.Name != "mu300-openwrt" {
++		return a.hangupCallConfirmed()
++	}
++	return 1, "", a.mu300Control("hangup", d.mu300CallID(), "")
++}
++
++func (a *agent) cloudAnswer(d cloudCallDescriptor) error {
++	if a.profile.Name != "mu300-openwrt" {
++		return a.answerCall()
++	}
++	return a.mu300Control("answer", d.mu300CallID(), "")
++}
+diff --git a/module/module-agent/mu300_cloud_target_test.go b/module/module-agent/mu300_cloud_target_test.go
+new file mode 100644
+index 0000000..5f6e839
+--- /dev/null
++++ b/module/module-agent/mu300_cloud_target_test.go
+@@ -0,0 +1,55 @@
++package main
++
++import (
++	"fmt"
++	"strings"
++	"testing"
++	"time"
++)
++
++// The phone's command for a call that is over must not touch the next call.
++func TestMU300CloudCommandsNeverReachAnotherCall(t *testing.T) {
++	const uuid = "d9b59660-05bb-4ea8-9aeb-4505b35c93f9"
++	for _, direction := range []string{"incoming", "outgoing"} {
++		for i, action := range []string{"end", "reject", "rescue_hangup", "answer", "dtmf"} {
++			for _, own := range []bool{true, false} {
++				t.Run(fmt.Sprint(direction, " ", action, " own=", own), func(t *testing.T) {
++					line, writes := `+CLCC: 1,1,0,0,0,"15550001111",129`+"\nOK", ""
++					a := testMU300Calls(t, func(command string, _ time.Duration) (string, error) {
++						if command != "AT+CLCC" {
++							writes += command
++						}
++						if command == "AT+CHUP" {
++							line = "OK"
++						}
++						return line, nil
++					})
++					a.push.config.AndroidAgentID = "agent"
++					if _, err := a.mu300RefreshCalls(); err != nil {
++						t.Fatal(err)
++					}
++					d := cloudCallDescriptor{CallID: "relay-call", LocalCallID: a.calls.Active.ID, CallUUID: uuid, Generation: 3, Direction: direction}
++					if direction == "incoming" {
++						d.CallID, d.LocalCallID = d.LocalCallID, ""
++					}
++					if !own { // another caller took the modem's only slot
++						line = `+CLCC: 1,1,4,0,0,"15550002222",129` + "\nOK"
++						if _, err := a.mu300RefreshCalls(); err != nil {
++							t.Fatal(err)
++						}
++					}
++					a.cloudCallCurrent = &d
++					command := cloudDeviceCommand{TargetAgentID: "agent", CommandID: fmt.Sprintf("9f9dc60b-3a36-4a0a-b87a-63a3ffb2714%d", i), Type: "call_control", Action: action, Owner: "iphone",
++						ExpiresAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano), Call: &cloudCommandCall{CallID: d.CallID, CallUUID: uuid, Generation: 3}}
++					if action == "dtmf" {
++						command.Type, command.Action, command.Number = "dtmf", "", "5"
++					}
++					result := a.executeCloudCommand(command)
++					if own && result.Status != "completed" || !own && (result.Status != "failed" || writes != "" || !strings.Contains(result.Error, "未操作其他通话")) {
++						t.Fatalf("%+v, modem got %q", result, writes)
++					}
++				})
++			}
++		}
 +	}
 +}
 diff --git a/module/module-agent/mu300_compat_test.go b/module/module-agent/mu300_compat_test.go
