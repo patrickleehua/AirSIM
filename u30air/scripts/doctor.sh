@@ -444,6 +444,11 @@ services() {
     kv airsim_service "$(yn [ -e "$R/etc/init.d/airsim" ])"
     kv airsim_enabled "$(yn enabled airsim)"
     kv airsim_running "$(yn running airsim-mu300d airsim-agent)"
+    # the owner's no-audio mode: one file, in a directory only root can look into
+    _data=$R/mnt/mu300-disk/extra/airsim/data
+    NO_AUDIO=$(yn eval '[ -e "$_data/no-audio" ] || [ -L "$_data/no-audio" ]')
+    [ ! -d "$_data" ] || [ -x "$_data" ] || NO_AUDIO=unknown
+    kv airsim_no_audio_mode "$NO_AUDIO"
     kv airsim_audio_setup_5_4 "$(word "$(first "$R/mnt/mu300-disk/extra/.airsim-complete-install/status")" \
         downloading_firmware staging reboot_required preparing ready failed)"
     kv airsim_audio_setup_6_18 "$(word "$(first "$R/mnt/mu300-disk/extra/.airsim-complete-install-6.18.67/status")" \
@@ -512,6 +517,19 @@ explain() {
     esac
 }
 
+# audio_only ITEM: it stands in the way of call audio only, not of pairing, status and SMS
+audio_only() { case $1 in kernel-*|audio-modules-missing|dsp-*|sound-card-missing|pcm-in-use) return 0 ;; esac; return 1; }
+# pick_items audio|other LIST: that part of a comma-separated list
+pick_items() {
+    _kind=$1; _rest=; _old=$IFS; IFS=,
+    for _i in $2; do
+        if audio_only "$_i"; then _is=audio; else _is=other; fi
+        [ "$_is" != "$_kind" ] || _rest="${_rest:+$_rest,}$_i"
+    done
+    IFS=$_old
+    printf '%s' "$_rest"
+}
+
 verdict() {
     if [ "$PROFILE" != unsupported ]; then
         if [ "$SET_FITS" != yes ]; then todo audio-modules-missing
@@ -520,20 +538,35 @@ verdict() {
         [ "$PROFILE" != u30-6.18.67 ] || [ "$PROFILES" = 3 ] || todo dsp-profiles-missing
         [ "$CARD" = yes ] && [ "$PCMS" = 2 ] || todo sound-card-missing
     fi
+    _audio=$(pick_items audio "$STOPS,$TODO")
+    _possible=no; [ -n "$(pick_items other "$STOPS")" ] || _possible=yes
+    V=ready-for-call-test
+    if [ "$NO_AUDIO" = yes ]; then
+        V=no-audio-mode
+        STOPS=$(pick_items other "$STOPS"); TODO=$(pick_items other "$TODO")
+    fi
     if [ -n "$STOPS" ]; then V=stop
-    elif [ -n "$TODO" ]; then V=action-needed
-    else V=ready-for-call-test; fi
+    elif [ -n "$TODO" ]; then V=action-needed; fi
     section '结论 verdict'
-    case $V in
-        stop) echo '  停止：有必须先解决的问题，不要安装或换内核。' ;;
-        action-needed) echo '  内核匹配，还有下面这些步骤。' ;;
+    [ "$NO_AUDIO" != yes ] || echo '  无声音模式：通话已关闭，不能拨打或接听。配对、状态和短信可用。'
+    case $V:$NO_AUDIO in
+        action-needed:yes) echo '  还有下面这些步骤。' ;;
+        no-audio-mode:*) echo '  无声音模式所需的前提都满足。' ;;
+        stop:*) echo '  停止：有必须先解决的问题，不要安装或换内核。' ;;
+        action-needed:*) echo '  内核匹配，还有下面这些步骤。' ;;
         *) echo '  前提都满足，可以安排经你同意的通话测试。这不代表声音已经验证。' ;;
     esac
     _old=$IFS; IFS=,
     for _i in $STOPS; do IFS=$_old; printf '  [必须] %s\n' "$(explain "$_i")"; IFS=,; done
     for _i in $TODO; do IFS=$_old; printf '  [待办] %s\n' "$(explain "$_i")"; IFS=,; done
+    if [ "$NO_AUDIO" = yes ]; then
+        for _i in $_audio; do IFS=$_old; printf '  [通话] %s\n' "$(explain "$_i")"; IFS=,; done
+    elif [ -n "$_audio" ] && [ "$_possible" = yes ]; then
+        echo '  [可选] 只想先测配对、状态和短信：可用无声音模式，见 u30air/README.md。此时不能打电话。'
+    fi
     IFS=$_old
     KV="${KV}verdict=$V${NL}blockers=${STOPS:-none}${NL}todo=${TODO:-none}$NL"
+    KV="${KV}audio_items=${_audio:-none}${NL}no_audio_mode_possible=$_possible$NL"
 }
 
 main() {
