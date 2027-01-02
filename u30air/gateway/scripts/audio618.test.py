@@ -99,7 +99,7 @@ esac
         self.write('/usr/lib/airsim/prepare-618',text,True)
         self.write('/sys/module/audio_reserve/parameters/missing','1')
         self.assertNotEqual(self.run_setup().returncode,0)
-        self.assertNotIn('start', (self.root/'events').read_text())
+        self.assertNotIn('start', (self.root/'events').read_text().splitlines()) # the DSP's own line
         self.next_boot()
         self.assertNotEqual(self.run_setup(START_FAIL='1').returncode,0)
         self.assertFalse((self.root/'run/airsim-618-prepared').exists())
