@@ -588,7 +588,20 @@ func (d *daemon) claim(w http.ResponseWriter, r *http.Request) {
 			write(w, 400, map[string]string{"error": "local_mode_cloud_conflict"})
 			return
 		}
-	} else {
+	}
+	// The LAN key is saved first. If the Agent took the registration and this failed,
+	// the router would use an SMS key and a pairing that the phone never confirmed.
+	known, confirmed := d.gateway.Has(localSecret), false
+	if d.gateway.Add(localSecret) != nil {
+		pairStorageFailure(w)
+		return
+	}
+	defer func() {
+		if !confirmed && !known {
+			_ = d.gateway.Remove(localSecret)
+		}
+	}()
+	if !localMode {
 		result = nil
 		// The SMS key goes to the Agent in the same write as the registration, so a
 		// key that was not saved is never confirmed.
@@ -621,10 +634,7 @@ func (d *daemon) claim(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if d.gateway.Add(localSecret) != nil {
-		pairStorageFailure(w)
-		return
-	}
+	confirmed = true
 	// Agent HTTP 200 acknowledges validation and persistence. Its configured
 	// field describes cloud push readiness, which can be false for a valid
 	// pairing (disabled cloud, missing relay, or management policy). The phone

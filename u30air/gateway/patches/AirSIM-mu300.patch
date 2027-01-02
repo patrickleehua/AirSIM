@@ -2674,10 +2674,10 @@ index 0000000..4c8361a
 +}
 diff --git a/module/module-agent/mu300_call_owner.go b/module/module-agent/mu300_call_owner.go
 new file mode 100644
-index 0000000..54afda7
+index 0000000..791c0d9
 --- /dev/null
 +++ b/module/module-agent/mu300_call_owner.go
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,80 @@
 +package main
 +
 +import "time"
@@ -2692,43 +2692,71 @@ index 0000000..54afda7
 +	Missed    bool   `json:"missed,omitempty"`
 +}
 +
-+// mu300ReportCall tells the phone that was notified of this incoming call. A
-+// caller who gives up must also silence a locked iPhone that has not connected.
++// mu300ReportCall tells the Relay, and the phone that was notified of this
++// incoming call, what became of it. A caller who gives up must also silence a
++// locked iPhone that has not connected. The next caller may replace the push
++// identity at any moment, so it is read here and only the requests run later.
 +func (a *agent) mu300ReportCall(call callRecord, phase string) {
-+	if call.Direction != "incoming" || phase != "active" && phase != "ended" {
-+		return
-+	}
-+	a.push.mu.Lock()
-+	known, uuid, generation := a.push.lastCallID == call.ID, a.push.lastUUID, a.push.lastGeneration
-+	a.push.mu.Unlock()
-+	if !known {
++	p := a.push
++	p.mu.Lock()
++	registration, client, enabled := p.config, p.client, p.cloudEnabledLocked()
++	known, uuid, generation := p.lastCallID == call.ID, p.lastUUID, p.lastGeneration
++	p.mu.Unlock()
++	if !enabled || !known || registration.RelayURL == "" || !validCallLifecyclePhase(phase) {
 +		return
 +	}
 +	a.mu.RLock()
 +	declined := a.mu300Declined == call.ID
 +	a.mu.RUnlock()
-+	_ = a.push.sendCallOwnerFacts(call.ID, uuid, generation, "android", phase, mu300CallFacts{
-+		Direction: call.Direction, Number: call.Number, SlotIndex: call.SlotIndex, Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
-+		Missed: phase == "ended" && call.Missed && !declined})
++	facts := mu300CallFacts{Direction: call.Direction, Number: call.Number, SlotIndex: call.SlotIndex,
++		Timestamp: time.Now().UTC().Format(time.RFC3339Nano), Missed: phase == "ended" && call.Missed && !declined}
++	go func() {
++		_ = p.postCallState(client, registration, call.ID, uuid, generation, phase)
++		if call.Direction == "incoming" && (phase == "active" || phase == "ended") {
++			_ = p.sendCallOwnerFacts(call.ID, uuid, generation, "android", phase, facts)
++		}
++	}()
 +}
 +
-+// mu300ReportIfOver covers a caller who gave up while the notification was still
-+// on its way: the Relay did not know the call yet and ignored its end.
-+func (a *agent) mu300ReportIfOver(id string) {
++// mu300PushIncoming announces a call only while it still rings. If it was
++// answered or ended while the notification was on its way, the Relay did not know
++// the call yet and ignored that report, so it is repeated afterwards.
++func (a *agent) mu300PushIncoming(call callRecord) {
++	var err error
++	for attempt := 0; attempt < 3; attempt++ {
++		if attempt > 0 {
++			time.Sleep(time.Duration(1<<attempt) * time.Second)
++		}
++		now, found := a.mu300CallNow(call.ID)
++		if !found || now.State != "incoming" && now.State != "waiting" {
++			return
++		}
++		if _, err = a.push.sendIncomingForProfile(now, time.Now(), a.profile.Name); err != nil {
++			continue
++		}
++		if now, found = a.mu300CallNow(call.ID); found {
++			if now.EndedAt != nil {
++				a.mu300ReportCall(now, "ended")
++			} else if now.State == "active" || now.State == "held" {
++				a.mu300ReportCall(now, "active")
++			}
++		}
++		return
++	}
++	a.debug.add("push", "tx", "来电推送失败", err.Error(), map[string]string{"call_id": call.ID})
++}
++
++func (a *agent) mu300CallNow(id string) (callRecord, bool) {
 +	a.mu.RLock()
-+	var over *callRecord
-+	for _, c := range a.calls.History {
-+		if c.ID == id && c.EndedAt != nil {
-+			copy := c
-+			over = &copy
-+			break
++	defer a.mu.RUnlock()
++	for _, calls := range [][]callRecord{a.mu300LiveCallsLocked(), a.calls.History} {
++		for _, c := range calls {
++			if c.ID == id {
++				return c, true
++			}
 +		}
 +	}
-+	a.mu.RUnlock()
-+	if over != nil {
-+		_ = a.push.sendCallState(id, "ended")
-+		a.mu300ReportCall(*over, "ended")
-+	}
++	return callRecord{}, false
 +}
 diff --git a/module/module-agent/mu300_caller_identity.go b/module/module-agent/mu300_caller_identity.go
 new file mode 100644
@@ -3210,7 +3238,7 @@ index 0000000..ab780d5
 +}
 diff --git a/module/module-agent/mu300_calls.go b/module/module-agent/mu300_calls.go
 new file mode 100644
-index 0000000..bda15d5
+index 0000000..5bbe9b2
 --- /dev/null
 +++ b/module/module-agent/mu300_calls.go
 @@ -0,0 +1,463 @@
@@ -3368,7 +3396,7 @@ index 0000000..bda15d5
 +	}
 +	for _, c := range ended {
 +		if a.push != nil {
-+			go func(c callRecord) { _ = a.push.sendCallState(c.ID, "ended"); a.mu300ReportCall(c, "ended") }(c)
++			a.mu300ReportCall(c, "ended")
 +		}
 +	}
 +	for _, c := range changed {
@@ -3377,7 +3405,7 @@ index 0000000..bda15d5
 +		}
 +		if a.push != nil {
 +			if phase := lifecyclePhaseForModemState(c.State); phase != "" {
-+				go func(c callRecord, phase string) { _ = a.push.sendCallState(c.ID, phase); a.mu300ReportCall(c, phase) }(c, phase)
++				a.mu300ReportCall(c, phase)
 +			}
 +		}
 +		if c.State == "active" {
@@ -7698,10 +7726,10 @@ index 0000000..bf3cd58
 +}
 diff --git a/module/module-agent/mu300_private_relay.go b/module/module-agent/mu300_private_relay.go
 new file mode 100644
-index 0000000..a102cdd
+index 0000000..2f4dea5
 --- /dev/null
 +++ b/module/module-agent/mu300_private_relay.go
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,227 @@
 +package main
 +
 +import (
@@ -7788,7 +7816,7 @@ index 0000000..a102cdd
 +	return writePushConfigAtomically(p.beforePrivatePath(), data)
 +}
 +
-+func (p *pushManager) restoreBeforePrivate() error {
++func (p *pushManager) restoreBeforePrivate(owner string) error {
 +	data, err := os.ReadFile(p.beforePrivatePath())
 +	var previous pushRegistration // empty: nothing was registered before
 +	if err == nil {
@@ -7798,6 +7826,9 @@ index 0000000..a102cdd
 +	}
 +	if err != nil {
 +		return err
++	}
++	if previous.DeviceID != "" {
++		previous.PairingOwner = owner // the phone may have paired again since
 +	}
 +	return p.commit(previous)
 +}
@@ -7845,7 +7876,7 @@ index 0000000..a102cdd
 +	if localOnly {
 +		return refuse("网关处于局域网模式，或手机未以云端模式配对")
 +	}
-+	if current.PairingOwner != owner && (current.PairingOwner != "" || current.private()) {
++	if current.PairingOwner != owner {
 +		return refuse("云端已配置给另一台手机；如需改用这台手机请重新配对")
 +	}
 +	if c.Op == "probe" {
@@ -7870,7 +7901,7 @@ index 0000000..a102cdd
 +		if !current.private() { // a repeated request after a lost reply
 +			return done, false, nil
 +		}
-+		return done, true, a.push.restoreBeforePrivate()
++		return done, true, a.push.restoreBeforePrivate(owner)
 +	}
 +	if _, err := mu300E2EKey(c.E2EKey); err != nil {
 +		return nil, false, err
@@ -7924,14 +7955,14 @@ index 0000000..a102cdd
 +	if !confirmed.Registered || busy {
 +		return refuse("自建 Relay 未确认，或刚刚有来电")
 +	}
-+	return done, true, a.push.store(next)
++	return done, true, a.push.storePrivate(current, next)
 +}
 diff --git a/module/module-agent/mu300_private_relay_test.go b/module/module-agent/mu300_private_relay_test.go
 new file mode 100644
-index 0000000..b8cb37f
+index 0000000..8f27143
 --- /dev/null
 +++ b/module/module-agent/mu300_private_relay_test.go
-@@ -0,0 +1,279 @@
+@@ -0,0 +1,389 @@
 +package main
 +
 +import (
@@ -7950,6 +7981,7 @@ index 0000000..b8cb37f
 +	*httptest.Server
 +	mu     sync.Mutex
 +	refuse bool
++	during func(path string)
 +	seen   map[string][]map[string]any
 +}
 +
@@ -7958,6 +7990,9 @@ index 0000000..b8cb37f
 +	f.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 +		var body map[string]any
 +		json.NewDecoder(r.Body).Decode(&body)
++		if f.during != nil {
++			f.during(r.URL.Path)
++		}
 +		f.mu.Lock()
 +		defer f.mu.Unlock()
 +		if f.refuse {
@@ -7975,6 +8010,13 @@ index 0000000..b8cb37f
 +	f.mu.Lock()
 +	defer f.mu.Unlock()
 +	return f.seen[path]
++}
++
++// The registration of a pairing runs in the background and reads the client.
++func trust(a *agent, relay *fakeRelay) {
++	a.push.mu.Lock()
++	a.push.client = relay.Client()
++	a.push.mu.Unlock()
 +}
 +
 +const otherOwner = "wlan:0000000000000000000000000000000000000000000000000000000000000002"
@@ -8019,7 +8061,7 @@ index 0000000..b8cb37f
 +func TestMU300PrivateRelayLifecycle(t *testing.T) {
 +	first, second := newFakeRelay(t), newFakeRelay(t)
 +	a := refreshAgent(t, refreshBody(map[string]any{"pairing_owner": refreshOwner, "e2e_key": privateKeyB}))
-+	a.push.client = first.Client() // both servers share httptest's certificate
++	trust(a, first) // both servers share httptest's certificate
 +	standard := a.push.config
 +	step := func(name string, code int, owner string, command map[string]any) map[string]any {
 +		t.Helper()
@@ -8111,7 +8153,7 @@ index 0000000..b8cb37f
 +	registration := privateRequest(relay, "apply", "a", privateKeyA, nil)["registration"].(map[string]any)
 +	registration["pairing_owner"], registration["e2e_key"] = refreshOwner, privateKeyA
 +	a := refreshAgent(t, registration)
-+	a.push.client = relay.Client()
++	trust(a, relay)
 +	if code, reply := privatePost(a, refreshOwner, privateRequest(relay, "apply", "a", privateKeyA, nil)); code != 200 {
 +		t.Fatalf("sync after the pairing: %d %v", code, reply)
 +	}
@@ -8131,7 +8173,7 @@ index 0000000..b8cb37f
 +		t.Errorf("without a cloud pairing: %d", code)
 +	}
 +	a = refreshAgent(t, refreshBody(map[string]any{"pairing_owner": refreshOwner}))
-+	a.push.client = relay.Client()
++	trust(a, relay)
 +	t.Setenv("AIRSIM_MU300_RELAY", "https://chosen.invalid")
 +	if code, _ := privatePost(a, refreshOwner, privateRequest(relay, "apply", "a", privateKeyA, nil)); code != 409 {
 +		t.Errorf("against the address set in LuCI: %d", code)
@@ -8162,19 +8204,79 @@ index 0000000..b8cb37f
 +	}
 +}
 +
++// A registration saved by an older version does not name its pairing.
++func TestMU300UpgradedRegistrationFindsItsPhone(t *testing.T) {
++	relay := newFakeRelay(t)
++	a := refreshAgent(t, refreshBody(nil))
++	trust(a, relay)
++	if code, _ := privatePost(a, otherOwner, privateRequest(relay, "apply", "b", privateKeyA, nil)); code != 409 {
++		t.Fatalf("another phone took the cloud over: %d", code)
++	}
++	if code, body := refreshPost(t, a, refreshOwner, refreshBody(nil)); code != 200 || a.push.config.PairingOwner != refreshOwner {
++		t.Fatalf("refresh: %d %s, owner %q", code, body, a.push.config.PairingOwner)
++	}
++	if code, reply := privatePost(a, refreshOwner, privateRequest(relay, "apply", "a", privateKeyA, nil)); code != 200 {
++		t.Errorf("the phone itself: %d %v", code, reply)
++	}
++}
++
++// Away from home the phone cannot reach the switch it used to pause the cloud.
++func TestMU300RefreshResumesPausedCloud(t *testing.T) {
++	a := refreshAgent(t, refreshBody(map[string]any{"pairing_owner": refreshOwner, "cloud_enabled": false}))
++	if code, _ := refreshPost(t, a, otherOwner, refreshBody(map[string]any{"device_secret": strings.Repeat("b", 32)})); code != 409 {
++		t.Errorf("another phone: %d", code)
++	}
++	if code, body := refreshPost(t, a, refreshOwner, refreshBody(nil)); code != 200 || !a.push.status().CloudEnabled {
++		t.Errorf("resume: %d %s", code, body)
++	}
++}
++
++func TestMU300RestoreNeverReturnsAnotherPhone(t *testing.T) {
++	relay := newFakeRelay(t)
++	private := func(owner string) map[string]any {
++		r := privateRequest(relay, "apply", "a", privateKeyA, nil)["registration"].(map[string]any)
++		r["pairing_owner"], r["e2e_key"] = owner, privateKeyA
++		return r
++	}
++	restore := func(a *agent, owner string) {
++		t.Helper()
++		if code, reply := privatePost(a, owner, privateRequest(relay, "restore", "a", "", nil)); code != 200 {
++			t.Fatalf("restore: %d %v", code, reply)
++		}
++	}
++	// Another phone paired with its private Relay.
++	a := refreshAgent(t, refreshBody(map[string]any{"pairing_owner": refreshOwner}))
++	trust(a, relay)
++	refreshPost(t, a, "", private(otherOwner))
++	restore(a, otherOwner)
++	if a.push.config.DeviceID != "" {
++		t.Error("the first phone's cloud came back")
++	}
++	// The same phone scanned the code, paired again with a new LAN key, then restored.
++	a = refreshAgent(t, refreshBody(map[string]any{"pairing_owner": refreshOwner}))
++	trust(a, relay)
++	if code, _ := privatePost(a, refreshOwner, privateRequest(relay, "apply", "a", privateKeyA, nil)); code != 200 {
++		t.Fatal("apply")
++	}
++	refreshPost(t, a, "", private(otherOwner))
++	restore(a, otherOwner)
++	if a.push.config.DeviceID != "phone-a" || a.push.config.PairingOwner != otherOwner {
++		t.Errorf("restored %q for %q", a.push.config.DeviceID, a.push.config.PairingOwner)
++	}
++}
++
 +func TestMU300UnsentSMSWaitsForTheRelay(t *testing.T) {
 +	relay := newFakeRelay(t)
-+	a := refreshAgent(t, refreshBody(map[string]any{"relay_url": relay.URL}))
-+	a.push.client = relay.Client()
++	a := refreshAgent(t, refreshBody(map[string]any{"relay_url": relay.URL, "pairing_owner": refreshOwner}))
++	trust(a, relay)
 +	messages := []smsMessage{}
 +	for _, id := range []string{"one", "two", "read"} {
 +		m := smsMessage{DeliveryID: id, Sender: "95588", Content: id, Timestamp: time.Now()}
 +		messages = append(messages, m)
 +		a.mu300KeepUnsent(m, os.ErrDeadlineExceeded)
-+		if id != "read" {
-+			a.messages = append(a.messages, storedSMS{Message: m})
-+		}
 +	}
++	a.mu300ForgetUnsent(otherOwner, []string{"one"}) // another phone at home read it
++	a.mu300ForgetUnsent(refreshOwner, []string{"read"})
 +	a.mu300KeepUnsent(messages[0], &relayCommandHTTPError{Status: 400})
 +	relay.refuse = true
 +	a.mu300SendUnsent()
@@ -8190,33 +8292,72 @@ index 0000000..b8cb37f
 +	}
 +}
 +
-+func TestMU300CallerWhoGivesUpIsReported(t *testing.T) {
++func TestMU300CallEndsAreReported(t *testing.T) {
 +	relay := newFakeRelay(t)
 +	a := refreshAgent(t, refreshBody(map[string]any{"relay_url": relay.URL}))
-+	a.push.client = relay.Client()
-+	a.push.lastCallID, a.push.lastUUID, a.push.lastGeneration = "call", "9b2c1a4e-0000-4000-8000-000000000001", 3
++	trust(a, relay)
 +	now := time.Now()
-+	over := callRecord{ID: "call", Direction: "incoming", State: "ended", Number: "15550001111", SlotIndex: new(int), Missed: true, EndedAt: &now}
-+	a.calls.History = []callRecord{over}
-+	a.mu300ReportIfOver("call")
-+	a.mu300ReportIfOver("still ringing")
-+	a.mu300Declined = "call"
-+	a.mu300ReportCall(over, "ended")
-+	a.mu300ReportCall(callRecord{ID: "other", Direction: "incoming"}, "ended")
-+	got := relay.requests("/v1/events/call-owner")
-+	if len(got) != 2 || got[0]["owner"] != "android" || got[0]["phase"] != "ended" || got[0]["missed"] != true || got[0]["direction"] != "incoming" || got[0]["number"] != "15550001111" || got[0]["slot_index"] != 0.0 || got[0]["agent_id"] != "mu300-fixture" {
-+		t.Fatalf("reported %v", got)
++	call := func(id string) callRecord {
++		return callRecord{ID: id, Direction: "incoming", State: "ended", Number: "15550001111", SlotIndex: new(int), Missed: true, EndedAt: &now}
 +	}
-+	if got[1]["missed"] != nil {
-+		t.Error("a declined call was reported as missed")
++	pushed := func(id string) {
++		a.push.mu.Lock()
++		a.push.lastCallID, a.push.lastUUID, a.push.lastGeneration = id, "9b2c1a4e-0000-4000-8000-000000000001", 3
++		a.push.mu.Unlock()
++	}
++	reports := func(n int) []map[string]any {
++		t.Helper()
++		for range 200 {
++			if got := relay.requests("/v1/events/call-owner"); len(got) >= n {
++				return got
++			}
++			time.Sleep(10 * time.Millisecond)
++		}
++		t.Fatalf("%d reports, want %d", len(relay.requests("/v1/events/call-owner")), n)
++		return nil
++	}
++	// The next caller rings before the first report has left.
++	relay.mu.Lock()
++	pushed("first")
++	a.mu300ReportCall(call("first"), "ended")
++	pushed("second")
++	relay.mu.Unlock()
++	got := reports(1)[0]
++	if got["call_id"] != "first" || got["owner"] != "android" || got["phase"] != "ended" || got["missed"] != true || got["direction"] != "incoming" || got["number"] != "15550001111" || got["slot_index"] != 0.0 || got["agent_id"] != "mu300-fixture" {
++		t.Errorf("reported %v", got)
++	}
++	a.mu300Declined = "second"
++	a.mu300ReportCall(call("second"), "ended")
++	if got := reports(2)[1]; got["call_id"] != "second" || got["missed"] != nil {
++		t.Errorf("a declined call was reported as missed: %v", got)
++	}
++	a.mu300ReportCall(call("never pushed"), "ended")
++
++	// Answered elsewhere while the notification was on its way.
++	ringing := callRecord{ID: "third", Direction: "incoming", State: "incoming"}
++	a.mu300Calls = map[int]callRecord{1: ringing}
++	relay.during = func(path string) {
++		if path == "/v2/events/call" {
++			a.mu.Lock()
++			a.mu300Calls[1] = callRecord{ID: "third", Direction: "incoming", State: "active"}
++			a.mu.Unlock()
++		}
++	}
++	a.mu300PushIncoming(ringing)
++	if got := reports(3)[2]; got["call_id"] != "third" || got["phase"] != "active" {
++		t.Errorf("answered elsewhere: %v", got)
++	}
++	a.mu300PushIncoming(ringing) // no longer ringing
++	if n := len(relay.requests("/v2/events/call")); n != 1 || len(reports(3)) != 3 {
++		t.Errorf("%d notifications", n)
 +	}
 +}
 diff --git a/module/module-agent/mu300_push_refresh.go b/module/module-agent/mu300_push_refresh.go
 new file mode 100644
-index 0000000..f899027
+index 0000000..c9d8b3a
 --- /dev/null
 +++ b/module/module-agent/mu300_push_refresh.go
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,58 @@
 +package main
 +
 +import (
@@ -8229,13 +8370,15 @@ index 0000000..f899027
 +// every authenticated LAN request with mu300OwnerHeader, and pairing has none:
 +// only pairing may choose the phone, the Relay or the mode. The caller holds
 +// registerMu, so a pairing cannot finish between this check and the write.
-+func (p *pushManager) mu300CheckRefresh(next *pushRegistration) error {
++func (p *pushManager) mu300CheckRefresh(next *pushRegistration, owner string) error {
 +	p.mu.Lock()
 +	defer p.mu.Unlock()
 +	if p.mu300LocalOnlyLocked() {
 +		return errors.New("网关处于局域网模式，或手机未以云端模式配对，未登记推送；如需推送请以云端模式重新配对")
 +	}
-+	if !p.cloudEnabledLocked() || next.LocalMode || next.CloudEnabled != nil && !*next.CloudEnabled {
++	// A phone that paused its cloud may resume it here: away from home it could
++	// not reach the switch. The owner's choice in LuCI is a policy and stays.
++	if mu300CloudPolicy(p.config) != "" || next.LocalMode || next.CloudEnabled != nil && !*next.CloudEnabled {
 +		return errors.New("云端设置与配对时不同，未登记推送；请重新配对")
 +	}
 +	if strings.TrimSpace(next.DeviceID) != p.config.DeviceID ||
@@ -8249,7 +8392,9 @@ index 0000000..f899027
 +	if p.config.RelayMode != "" || next.RelayMode != "" || next.E2EKey != "" || next.PairingOwner != "" {
 +		return errors.New("自建 Relay 须由 iPhone 重新同步，未登记推送")
 +	}
-+	next.E2EKey, next.PairingOwner = p.config.E2EKey, p.config.PairingOwner
++	// Registrations saved by older versions do not name their pairing. The secret
++	// has just proved that this is the phone.
++	next.E2EKey, next.PairingOwner = p.config.E2EKey, owner
 +	return nil
 +}
 +
@@ -8273,10 +8418,10 @@ index 0000000..f899027
 +}
 diff --git a/module/module-agent/mu300_push_refresh_test.go b/module/module-agent/mu300_push_refresh_test.go
 new file mode 100644
-index 0000000..03bad79
+index 0000000..b76237a
 --- /dev/null
 +++ b/module/module-agent/mu300_push_refresh_test.go
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,129 @@
 +package main
 +
 +import (
@@ -8360,7 +8505,6 @@ index 0000000..03bad79
 +		"Relay removed":             {request: change{"relay_url": ""}},
 +		"switch to local":           {request: change{"local_mode": true, "cloud_enabled": false}},
 +		"cloud turned off":          {request: change{"cloud_enabled": false}},
-+		"cloud was off at pairing":  {paired: change{"cloud_enabled": false}},
 +		"gateway in local mode":     {mode: "local"},
 +		"gateway mode is invalid":   {mode: "other"},
 +		"gateway names other Relay": {relay: "https://127.0.0.1:2"},
@@ -10062,10 +10206,10 @@ index 0000000..0cdcb7a
 +}
 diff --git a/module/module-agent/mu300_sms.go b/module/module-agent/mu300_sms.go
 new file mode 100644
-index 0000000..9166046
+index 0000000..3254163
 --- /dev/null
 +++ b/module/module-agent/mu300_sms.go
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,588 @@
 +package main
 +
 +import (
@@ -10102,7 +10246,7 @@ index 0000000..9166046
 +	lines                       map[string]string // delivery ID to own number; see mu300_sms_lines.go
 +	linesUnsaved                bool
 +	salt                        []byte // see mu300_sms_salt.go
-+	saltLoaded                  bool
++	saltSaved                   bool
 +	runSend                     func(context.Context, string) (string, error)
 +	runLong                     func(requests []string, between func()) error
 +	hasEmoji                    func() bool
@@ -10252,7 +10396,7 @@ index 0000000..9166046
 +	if errors.Is(err, os.ErrNotExist) {
 +		return ack, nil
 +	}
-+	if err != nil || json.Unmarshal(data, &ack) != nil || ack == nil || len(ack) > 50000 {
++	if err != nil || json.Unmarshal(data, &ack) != nil || ack == nil || len(ack) > mu300SMSAckLimit {
 +		return nil, errors.New("SMS delivery state unavailable; preserved for recovery")
 +	}
 +	return ack, nil
@@ -10310,21 +10454,22 @@ index 0000000..9166046
 +	}
 +	b.mu.Lock()
 +	defer b.mu.Unlock()
++	items, err := b.snapshot()
++	if err != nil {
++		a.setSMSError(err)
++		return
++	}
++	b.loadLines()
++	if err := b.blindIDs(items); err != nil {
++		a.setSMSError(err)
++		return
++	}
 +	acks, err := b.loadAcks()
 +	if err != nil {
 +		a.setSMSError(err)
 +		return
 +	}
-+	items, err := b.snapshot()
-+	if err == nil {
-+		err = b.blindIDs(items)
-+	}
-+	if err != nil {
-+		a.setSMSError(err)
-+		return
-+	}
 +	b.lastSuccess = time.Now().Unix()
-+	b.loadLines()
 +	seen := make(map[string]bool, len(items))
 +	pending := []storedSMS{}
 +	push := []smsMessage{}
@@ -10407,7 +10552,7 @@ index 0000000..9166046
 +			acks[id] = true
 +		}
 +	}
-+	if len(acks) > 50000 {
++	if len(acks) > mu300SMSAckLimit {
 +		return 0, errors.New("SMS acknowledgement storage limit reached")
 +	}
 +	if n == 0 {
@@ -10446,6 +10591,8 @@ index 0000000..9166046
 +}
 +
 +const mu300SMSOperationLimit = 16
++
++const mu300SMSAckLimit = 50000
 +
 +var errMU300SMSUnconfirmed = errors.New("SMS submission not confirmed; check recipient before retrying; no automatic resend")
 +
@@ -12224,10 +12371,10 @@ index 0000000..ad8ba5e
 +}
 diff --git a/module/module-agent/mu300_sms_salt.go b/module/module-agent/mu300_sms_salt.go
 new file mode 100644
-index 0000000..6ba0cbb
+index 0000000..095f9e2
 --- /dev/null
 +++ b/module/module-agent/mu300_sms_salt.go
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,91 @@
 +package main
 +
 +import (
@@ -12243,23 +12390,23 @@ index 0000000..6ba0cbb
 +
 +// A delivery ID is a digest of the message. The Relay sees it next to an encrypted
 +// text, so it could test guesses such as short codes. A secret that never leaves the
-+// router prevents that. Installations that already acknowledged messages keep their
-+// IDs: new ones would bring every old message back.
++// router prevents that.
 +func (b *mu300SMSBackend) blindIDs(items []storedSMS) error {
-+	if len(items) > 0 && !b.saltLoaded {
++	if len(items) > 0 && !b.saltSaved {
 +		if err := b.loadSalt(); err != nil {
 +			return err
 +		}
 +	}
-+	if b.salt == nil {
-+		return nil
-+	}
 +	for i := range items {
-+		mac := hmac.New(sha256.New, b.salt)
-+		mac.Write([]byte(items[i].Message.DeliveryID))
-+		items[i].Message.DeliveryID = "mu300-" + hex.EncodeToString(mac.Sum(nil))
++		items[i].Message.DeliveryID = b.blindID(items[i].Message.DeliveryID)
 +	}
 +	return nil
++}
++
++func (b *mu300SMSBackend) blindID(id string) string {
++	mac := hmac.New(sha256.New, b.salt)
++	mac.Write([]byte(id))
++	return "mu300-" + hex.EncodeToString(mac.Sum(nil))
 +}
 +
 +func (b *mu300SMSBackend) loadSalt() error {
@@ -12270,30 +12417,61 @@ index 0000000..6ba0cbb
 +				b.salt = nil
 +				return errors.New("SMS identity secret damaged; preserved for recovery")
 +			}
-+			b.saltLoaded = true
++			b.saltSaved = true
 +			return nil
 +		}
-+		if _, err := os.Lstat(filepath.Join(b.state, "acks.json")); err == nil {
-+			b.saltLoaded = true
-+			return nil
++		if !errors.Is(err, os.ErrNotExist) {
++			return errors.New("SMS identity secret unavailable")
 +		}
 +		salt := make([]byte, 32)
 +		if _, err := rand.Read(salt); err != nil {
 +			return err
 +		}
 +		b.salt = salt
++		if err := b.convertIDs(); err != nil {
++			b.salt = nil
++			return err
++		}
 +	}
 +	// Storage that cannot be written must not stop messages from arriving. The
 +	// next scan tries again with the same secret.
-+	b.saltLoaded = b.save("id-salt.json", b.salt) == nil
++	b.saltSaved = b.save("id-salt.json", b.salt) == nil
++	return nil
++}
++
++// convertIDs keeps messages that were acknowledged before this version from coming
++// back. The old IDs stay, so a power cut before the secret is saved does no harm:
++// the next start converts them again.
++func (b *mu300SMSBackend) convertIDs() error {
++	acks, err := b.loadAcks()
++	if err != nil {
++		return err
++	}
++	if len(acks) > 0 {
++		both := make(map[string]bool, 2*len(acks))
++		for id := range acks {
++			both[b.blindID(id)] = true
++			if 2*len(acks) <= mu300SMSAckLimit {
++				both[id] = true
++			}
++		}
++		if err := b.save("acks.json", both); err != nil {
++			return err
++		}
++	}
++	lines := make(map[string]string, len(b.lines))
++	for id, number := range b.lines {
++		lines[b.blindID(id)], b.linesUnsaved = number, true
++	}
++	b.lines = lines
 +	return nil
 +}
 diff --git a/module/module-agent/mu300_sms_salt_test.go b/module/module-agent/mu300_sms_salt_test.go
 new file mode 100644
-index 0000000..fd1f8e4
+index 0000000..f6eb3af
 --- /dev/null
 +++ b/module/module-agent/mu300_sms_salt_test.go
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,43 @@
 +package main
 +
 +import (
@@ -12319,9 +12497,18 @@ index 0000000..fd1f8e4
 +	if info, err := os.Stat(filepath.Join(fresh, "id-salt.json")); err != nil || info.Mode().Perm() != 0600 {
 +		t.Errorf("secret file: %v %v", info, err)
 +	}
++	// Acknowledged by the previous version; the second start follows a power cut
++	// before the secret was saved.
 +	os.WriteFile(filepath.Join(upgraded, "acks.json"), []byte(`{"mu300-known":true}`), 0600)
-+	if ids(upgraded) != "mu300-known" {
-+		t.Error("an upgrade would bring acknowledged messages back")
++	for range 2 {
++		os.Remove(filepath.Join(upgraded, "id-salt.json"))
++		b := &mu300SMSBackend{state: upgraded, lines: map[string]string{"mu300-known": "15550009999"}}
++		items := []storedSMS{{Message: smsMessage{DeliveryID: "mu300-known"}}}
++		err := b.blindIDs(items)
++		acks, _ := b.loadAcks()
++		if id := items[0].Message.DeliveryID; err != nil || id == "mu300-known" || !acks[id] || b.lines[id] != "15550009999" || len(b.lines) != 1 {
++			t.Errorf("upgrade: %v, %s acknowledged %v, label %v", err, id, acks[id], b.lines)
++		}
 +	}
 +	os.WriteFile(filepath.Join(fresh, "id-salt.json"), []byte(`"x"`), 0600)
 +	if (&mu300SMSBackend{state: fresh}).blindIDs(make([]storedSMS, 1)) == nil {
@@ -13428,13 +13615,16 @@ index 0000000..2cc0e56
 +}
 diff --git a/module/module-agent/mu300_sms_unsent.go b/module/module-agent/mu300_sms_unsent.go
 new file mode 100644
-index 0000000..a15ebf2
+index 0000000..4ed5371
 --- /dev/null
 +++ b/module/module-agent/mu300_sms_unsent.go
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,62 @@
 +package main
 +
-+import "errors"
++import (
++	"errors"
++	"slices"
++)
 +
 +const mu300UnsentLimit = 64
 +
@@ -13462,16 +13652,7 @@ index 0000000..a15ebf2
 +	if len(waiting) == 0 {
 +		return
 +	}
-+	a.mu.RLock()
-+	unread := make(map[string]bool, len(a.messages))
-+	for _, item := range a.messages {
-+		unread[item.Message.DeliveryID] = true
-+	}
-+	a.mu.RUnlock()
 +	for i, message := range waiting {
-+		if !unread[message.DeliveryID] { // the phone already has it from the LAN
-+			continue
-+		}
 +		if _, err := a.push.sendSMS(message); err != nil {
 +			a.mu300KeepUnsent(message, err)
 +			var refused *relayCommandHTTPError
@@ -13485,6 +13666,20 @@ index 0000000..a15ebf2
 +			return
 +		}
 +	}
++}
++
++// mu300ForgetUnsent runs when a phone has saved messages over the LAN. Only the
++// phone that uses the cloud can make its own notification unnecessary.
++func (a *agent) mu300ForgetUnsent(owner string, ids []string) {
++	if a.push == nil {
++		return
++	}
++	a.push.mu.Lock()
++	defer a.push.mu.Unlock()
++	if owner == "" || a.push.config.PairingOwner != owner {
++		return
++	}
++	a.push.smsUnsent = slices.DeleteFunc(a.push.smsUnsent, func(m smsMessage) bool { return slices.Contains(ids, m.DeliveryID) })
 +}
 diff --git a/module/module-agent/mu300_terminal_test.go b/module/module-agent/mu300_terminal_test.go
 new file mode 100644
@@ -14823,7 +15018,7 @@ index 0000000..cdf375f
 +	}
 +}
 diff --git a/module/module-agent/push.go b/module/module-agent/push.go
-index dabc119..75cea7f 100644
+index dabc119..0051f2e 100644
 --- a/module/module-agent/push.go
 +++ b/module/module-agent/push.go
 @@ -33,6 +33,7 @@ type pushRegistration struct {
@@ -15023,10 +15218,20 @@ index dabc119..75cea7f 100644
  	registration.DeviceID = strings.TrimSpace(registration.DeviceID)
  	registration.BundleID = strings.TrimSpace(registration.BundleID)
  	registration.RelayURL = strings.TrimRight(strings.TrimSpace(registration.RelayURL), "/")
-@@ -353,6 +399,14 @@ func (p *pushManager) store(registration pushRegistration) error {
+@@ -353,6 +399,24 @@ func (p *pushManager) store(registration pushRegistration) error {
  	if err := validatePushRegistration(registration); err != nil {
  		return err
  	}
++	if registration.private() && !(previous.private() && previous.DeviceID == registration.DeviceID) {
++		// Installed by a new pairing: the earlier registration may be another
++		// phone's, so nothing comes back when this one is restored.
++		previous = pushRegistration{}
++	}
++	return p.storePrivate(previous, registration)
++}
++
++// storePrivate also keeps what the sealed restore request may bring back.
++func (p *pushManager) storePrivate(previous, registration pushRegistration) error {
 +	if err := p.keepBeforePrivate(previous, registration); err != nil {
 +		return err
 +	}
@@ -15038,7 +15243,7 @@ index dabc119..75cea7f 100644
  	data, err := json.MarshalIndent(registration, "", "  ")
  	if err != nil {
  		return err
-@@ -382,6 +436,9 @@ func (p *pushManager) store(registration pushRegistration) error {
+@@ -382,6 +446,9 @@ func (p *pushManager) store(registration pushRegistration) error {
  	p.config = registration
  	p.lastError = ""
  	p.mu.Unlock()
@@ -15048,7 +15253,7 @@ index dabc119..75cea7f 100644
  	return nil
  }
  
-@@ -441,6 +498,9 @@ func syncPushConfigDirectory(path string) error {
+@@ -441,6 +508,9 @@ func syncPushConfigDirectory(path string) error {
  }
  
  func (p *pushManager) cloudEnabledLocked() bool {
@@ -15058,7 +15263,7 @@ index dabc119..75cea7f 100644
  	if p.config.LocalMode {
  		return false
  	}
-@@ -454,6 +514,9 @@ func (p *pushManager) setCloudEnabled(enabled bool) error {
+@@ -454,6 +524,9 @@ func (p *pushManager) setCloudEnabled(enabled bool) error {
  	if registration.LocalMode && enabled {
  		return errors.New("本地模式不能启用云端模式")
  	}
@@ -15068,7 +15273,7 @@ index dabc119..75cea7f 100644
  	registration.CloudEnabled = &enabled
  	return p.store(registration)
  }
-@@ -464,17 +527,21 @@ func (p *pushManager) status() pushStatus {
+@@ -464,17 +537,21 @@ func (p *pushManager) status() pushStatus {
  	cloudEnabled := p.cloudEnabledLocked()
  	baseReady := cloudEnabled && p.config.DeviceID != "" && p.config.RelayURL != ""
  	return pushStatus{
@@ -15101,7 +15306,7 @@ index dabc119..75cea7f 100644
  	}
  }
  
-@@ -482,7 +549,11 @@ func (p *pushManager) sendRegistration() error {
+@@ -482,7 +559,11 @@ func (p *pushManager) sendRegistration() error {
  	p.mu.Lock()
  	registration := p.config
  	client := p.client
@@ -15113,7 +15318,7 @@ index dabc119..75cea7f 100644
  	if registration.CloudEnabled != nil && !*registration.CloudEnabled {
  		return nil
  	}
-@@ -497,16 +568,20 @@ func (p *pushManager) sendRegistration() error {
+@@ -497,16 +578,20 @@ func (p *pushManager) sendRegistration() error {
  		registration.AgentMediaCapabilities,
  		registration.ForceLegacyPCM,
  	)
@@ -15136,7 +15341,7 @@ index dabc119..75cea7f 100644
  		p.mu.Unlock()
  		return false, nil
  	}
-@@ -522,10 +597,18 @@ func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error)
+@@ -522,10 +607,18 @@ func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error)
  		generation = p.lastGeneration
  	} else {
  		var err error
@@ -15159,7 +15364,7 @@ index dabc119..75cea7f 100644
  		}
  		secret, err = randomCallSecret()
  		if err != nil {
-@@ -552,7 +635,7 @@ func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error)
+@@ -552,7 +645,7 @@ func (p *pushManager) sendIncoming(call callRecord, now time.Time) (bool, error)
  		Event:   "incoming_call", DeviceID: registration.DeviceID,
  		DeviceSecret: registration.DeviceSecret, CallID: call.ID, CallUUID: uuid,
  		Generation: generation, CallSecret: secret,
@@ -15168,7 +15373,7 @@ index dabc119..75cea7f 100644
  		ExpiresAt: now.Add(45 * time.Second).UTC().Format(time.RFC3339Nano),
  		MediaTransport: resolveCloudMediaTransport(
  			registration.MediaTransport,
-@@ -591,7 +674,7 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
+@@ -591,7 +684,7 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
  	}
  	p.mu.Lock()
  	registration := p.config
@@ -15177,7 +15382,7 @@ index dabc119..75cea7f 100644
  		p.smsDelivered[message.DeliveryID] || p.smsInFlight[message.DeliveryID] {
  		p.mu.Unlock()
  		return false, nil
-@@ -601,12 +684,16 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
+@@ -601,12 +694,16 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
  	p.mu.Unlock()
  
  	payload := incomingSMSPushEvent{
@@ -15197,7 +15402,7 @@ index dabc119..75cea7f 100644
  	p.mu.Lock()
  	delete(p.smsInFlight, message.DeliveryID)
  	if err != nil {
-@@ -626,9 +713,13 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
+@@ -626,9 +723,13 @@ func (p *pushManager) sendSMS(message smsMessage) (bool, error) {
  	return true, nil
  }
  
@@ -15214,7 +15419,7 @@ index dabc119..75cea7f 100644
  		(phase != "active" && phase != "ended") {
  		return errors.New("通话所有权事件无效")
  	}
-@@ -636,15 +727,15 @@ func (p *pushManager) sendCallOwner(callID, callUUID, owner, phase string) error
+@@ -636,15 +737,15 @@ func (p *pushManager) sendCallOwner(callID, callUUID, owner, phase string) error
  	registration := p.config
  	client := p.client
  	cloudEnabled := p.cloudEnabledLocked()
@@ -15234,7 +15439,18 @@ index dabc119..75cea7f 100644
  	})
  }
  
-@@ -686,6 +777,9 @@ func validCallLifecyclePhase(phase string) bool {
+@@ -666,6 +767,10 @@ func (p *pushManager) sendCallState(callID, phase string) error {
+ 	if !cloudEnabled || registration.RelayURL == "" || callUUID == "" {
+ 		return nil
+ 	}
++	return p.postCallState(client, registration, callID, callUUID, generation, phase)
++}
++
++func (p *pushManager) postCallState(client *http.Client, registration pushRegistration, callID, callUUID string, generation uint64, phase string) error {
+ 	return p.postJSON(client, registration.RelayURL+"/v2/events/call-state", callStatePushEvent{
+ 		AgentID: registration.AndroidAgentID,
+ 		Event:   "call_state", DeviceID: registration.DeviceID,
+@@ -686,6 +791,9 @@ func validCallLifecyclePhase(phase string) bool {
  }
  
  func (p *pushManager) sendHeartbeat(snapshot agentHeartbeatSnapshot) error {
@@ -15244,7 +15460,7 @@ index dabc119..75cea7f 100644
  	if snapshot.CellularState != "registered" && snapshot.CellularState != "searching" &&
  		snapshot.CellularState != "denied" && snapshot.CellularState != "unregistered" {
  		return errors.New("蜂窝心跳状态无效")
-@@ -696,20 +790,31 @@ func (p *pushManager) sendHeartbeat(snapshot agentHeartbeatSnapshot) error {
+@@ -696,20 +804,31 @@ func (p *pushManager) sendHeartbeat(snapshot agentHeartbeatSnapshot) error {
  	cloudEnabled := p.cloudEnabledLocked()
  	p.mu.Unlock()
  	if !cloudEnabled || registration.RelayURL == "" {
@@ -15280,7 +15496,7 @@ index dabc119..75cea7f 100644
  }
  
  func (p *pushManager) commandRegistration() (pushRegistration, bool) {
-@@ -784,17 +889,24 @@ func (p *pushManager) postJSON(client *http.Client, endpoint string, value any)
+@@ -784,17 +903,24 @@ func (p *pushManager) postJSON(client *http.Client, endpoint string, value any)
  }
  
  func (p *pushManager) postJSONResponse(client *http.Client, endpoint string, value, output any) error {
@@ -15307,14 +15523,14 @@ index dabc119..75cea7f 100644
  	if err != nil {
  		return err
  	}
-@@ -839,6 +951,14 @@ func (a *agent) pushRegister(response http.ResponseWriter, request *http.Request
+@@ -839,6 +965,14 @@ func (a *agent) pushRegister(response http.ResponseWriter, request *http.Request
  	if !decodeJSON(response, request, &registration) {
  		return
  	}
 +	a.push.registerMu.Lock()
 +	defer a.push.registerMu.Unlock()
 +	if request.Header.Get(mu300OwnerHeader) != "" {
-+		if err := a.push.mu300CheckRefresh(&registration); err != nil {
++		if err := a.push.mu300CheckRefresh(&registration, request.Header.Get(mu300OwnerHeader)); err != nil {
 +			writeError(response, http.StatusConflict, err.Error())
 +			return
 +		}
@@ -15322,7 +15538,7 @@ index dabc119..75cea7f 100644
  	if err := a.push.store(registration); err != nil {
  		writeError(response, http.StatusBadRequest, err.Error())
  		return
-@@ -874,6 +994,12 @@ func (a *agent) pushMode(response http.ResponseWriter, request *http.Request) {
+@@ -874,6 +1008,12 @@ func (a *agent) pushMode(response http.ResponseWriter, request *http.Request) {
  	if !decodeJSON(response, request, &body) {
  		return
  	}
@@ -15335,7 +15551,7 @@ index dabc119..75cea7f 100644
  	if err := a.push.setCloudEnabled(body.Enabled); err != nil {
  		writeError(response, http.StatusBadRequest, err.Error())
  		return
-@@ -891,6 +1017,16 @@ func (a *agent) syncPushRegistration() {
+@@ -891,6 +1031,16 @@ func (a *agent) syncPushRegistration() {
  			time.Sleep(time.Duration(1<<attempt) * time.Second)
  		}
  		if err := a.push.sendRegistration(); err == nil {
@@ -15352,19 +15568,25 @@ index dabc119..75cea7f 100644
  			if syncErr := a.syncCloudCommandsOnce(); syncErr != nil {
  				a.debug.add("cloud-command", "pull_failed", "注册后拉取待处理命令失败", syncErr.Error(), nil)
  			}
-@@ -925,7 +1061,10 @@ func (a *agent) scheduleIncomingPush(callID string) {
+@@ -920,12 +1070,16 @@ func (a *agent) scheduleIncomingPush(callID string) {
+ 		}
+ 		call := *a.calls.Active
+ 		a.mu.RUnlock()
++		if a.profile.Name == "mu300-openwrt" {
++			a.mu300PushIncoming(call)
++			return
++		}
+ 		var lastErr error
+ 		for attempt := 0; attempt < 3; attempt++ {
  			if attempt > 0 {
  				time.Sleep(time.Duration(1<<attempt) * time.Second)
  			}
 -			if _, err := a.push.sendIncoming(call, time.Now()); err == nil {
 +			if _, err := a.push.sendIncomingForProfile(call, time.Now(), a.profile.Name); err == nil {
-+				if a.profile.Name == "mu300-openwrt" {
-+					a.mu300ReportIfOver(call.ID)
-+				}
  				return
  			} else {
  				lastErr = err
-@@ -954,6 +1093,7 @@ func (a *agent) scheduleSMSPush(message smsMessage) {
+@@ -954,6 +1108,7 @@ func (a *agent) scheduleSMSPush(message smsMessage) {
  			}
  		}
  		if lastErr != nil {
@@ -15490,7 +15712,7 @@ index ed8cb50..5974005 100644
  		return runtimeProfile{
  			Name:           "android-avf",
 diff --git a/module/module-agent/sms.go b/module/module-agent/sms.go
-index 2f0b57c..ff36f70 100644
+index 2f0b57c..40e2e28 100644
 --- a/module/module-agent/sms.go
 +++ b/module/module-agent/sms.go
 @@ -16,6 +16,8 @@ import (
@@ -15587,7 +15809,7 @@ index 2f0b57c..ff36f70 100644
  	phone := normalizeDialNumber(rawPhone)
  	if phone == "" || len(phone) > 82 || strings.TrimSpace(message) == "" || len([]rune(message)) > 2000 {
  		return 0, errors.New("号码或短信内容无效")
-@@ -444,6 +477,15 @@ func (a *agent) smsAck(response http.ResponseWriter, request *http.Request) {
+@@ -444,6 +477,16 @@ func (a *agent) smsAck(response http.ResponseWriter, request *http.Request) {
  	if !decodeJSON(response, request, &body) {
  		return
  	}
@@ -15597,13 +15819,14 @@ index 2f0b57c..ff36f70 100644
 +			writeError(response, http.StatusServiceUnavailable, err.Error())
 +			return
 +		}
++		a.mu300ForgetUnsent(request.Header.Get(mu300OwnerHeader), body.IDs)
 +		writeJSON(response, http.StatusOK, map[string]int{"acknowledged": n})
 +		return
 +	}
  	requested := make(map[string]bool, len(body.IDs))
  	for _, id := range body.IDs {
  		if id != "" {
-@@ -485,6 +527,9 @@ func (a *agent) smsAck(response http.ResponseWriter, request *http.Request) {
+@@ -485,6 +528,9 @@ func (a *agent) smsAck(response http.ResponseWriter, request *http.Request) {
  }
  
  func (a *agent) deleteStoredSMS(item storedSMS) error {
@@ -15613,7 +15836,7 @@ index 2f0b57c..ff36f70 100644
  	if item.Memory == "ANDROID" {
  		return nil
  	}
-@@ -512,6 +557,10 @@ func (a *agent) smsSettings(response http.ResponseWriter, request *http.Request)
+@@ -512,6 +558,10 @@ func (a *agent) smsSettings(response http.ResponseWriter, request *http.Request)
  		writeError(response, http.StatusBadRequest, "缺少 auto_cleanup_me")
  		return
  	}
@@ -15624,7 +15847,7 @@ index 2f0b57c..ff36f70 100644
  	// 新协议始终在手机确认落盘后清理，旧客户端的开关请求只保留兼容响应。
  	a.mu.Lock()
  	a.smsAuto = true
-@@ -523,6 +572,10 @@ func (a *agent) smsClear(response http.ResponseWriter, request *http.Request) {
+@@ -523,6 +573,10 @@ func (a *agent) smsClear(response http.ResponseWriter, request *http.Request) {
  	if !requireMethod(response, request, http.MethodPost) {
  		return
  	}
@@ -15635,7 +15858,7 @@ index 2f0b57c..ff36f70 100644
  	if a.profile.AndroidTelecom {
  		a.mu.Lock()
  		totalBefore := len(a.messages)
-@@ -563,6 +616,15 @@ func (a *agent) simIdentity(response http.ResponseWriter, request *http.Request)
+@@ -563,6 +617,15 @@ func (a *agent) simIdentity(response http.ResponseWriter, request *http.Request)
  	if !requireMethod(response, request, http.MethodGet) {
  		return
  	}

@@ -85,7 +85,7 @@ final class BenchUITests: XCTestCase {
         continueAfterFailure = true
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
         app.activate() // run.sh started it, to keep its debug output
-        let notes = app.buttons["确定并关闭新功能介绍"]
+        let notes = app.buttons.matching(NSPredicate(format: "label IN %@", ["开始使用", "确定并关闭新功能介绍"])).firstMatch
         if appears(notes, 15) { notes.tap() }
         let later = app.buttons["稍后在设置中配对"]
         if appears(later, 5) { later.tap() }

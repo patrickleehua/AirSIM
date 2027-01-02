@@ -167,7 +167,7 @@ func TestPairingCloudStorageFailureHasNoRegistrationProof(t *testing.T) {
 	d.session = s
 	w := httptest.NewRecorder()
 	d.claim(w, httptest.NewRequest("POST", "/pair/v1/claim", bytes.NewReader(encryptedPairingClaim(t, s, s.Code, pairingRegistrationFixture(9)))))
-	if requests != 1 || w.Code != 500 || strings.Contains(w.Body.String(), "registration_proof") || d.paired || len(d.gateway.Clients()) != 0 {
+	if requests != 0 || w.Code != 500 || strings.Contains(w.Body.String(), "registration_proof") || d.paired || len(d.gateway.Clients()) != 0 {
 		t.Fatal("partial cloud save acknowledged")
 	}
 }

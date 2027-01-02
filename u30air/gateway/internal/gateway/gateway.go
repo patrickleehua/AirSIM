@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -100,6 +101,14 @@ func (g *Gateway) Add(encoded string) error {
 	g.keys = keys
 	return nil
 }
+
+// Has reports whether this exact key is already paired.
+func (g *Gateway) Has(encoded string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Contains(g.keys, encoded)
+}
+
 func (g *Gateway) persistKeys(keys []string) error {
 	b, _ := json.Marshal(keys)
 	f, err := os.OpenFile(g.path+".tmp", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
