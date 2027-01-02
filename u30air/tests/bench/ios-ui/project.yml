@@ -1,0 +1,14 @@
+# Generated into a temporary directory by run.sh; iOS/AirSIM.xcodeproj is not used.
+name: BenchUI
+options: { bundleIdPrefix: local.airsim.bench, createIntermediateGroups: false }
+targets:
+  BenchUI:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [BenchUITests.swift]
+    settings: { GENERATE_INFOPLIST_FILE: YES, SWIFT_VERSION: "5.0" }
+schemes:
+  BenchUI:
+    build: { targets: { BenchUI: [test] } }
+    test: { targets: [BenchUI] }
