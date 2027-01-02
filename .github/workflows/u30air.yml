@@ -1,10 +1,11 @@
 name: U30 Air gateway
 
 on:
+  # The protocol and relay jobs also test the app's and the Relay's own sources.
   push:
-    paths: ['u30air/**', '.github/workflows/u30air.yml']
+    paths: ['u30air/**', 'iOS/**', 'push-relay-worker/**', '.github/workflows/u30air.yml']
   pull_request:
-    paths: ['u30air/**', '.github/workflows/u30air.yml']
+    paths: ['u30air/**', 'iOS/**', 'push-relay-worker/**', '.github/workflows/u30air.yml']
 
 permissions:
   contents: read
@@ -12,6 +13,12 @@ permissions:
 concurrency:
   group: u30air-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  # The versions inside GO_IMAGE and NODE_IMAGE of u30air/scripts/test.sh.
+  GO_VERSION: '1.24.13'
+  NODE_VERSION: '22.24.0'
+  GOTOOLCHAIN: local
 
 jobs:
   gateway:
@@ -31,3 +38,59 @@ jobs:
         run: u30air/tests/hardware/run.sh
       - name: Build twice and compare
         run: u30air/scripts/build.sh --verify
+
+  # The unchanged Relay in workerd with the real Agent. APNs and the phone are simulated.
+  relay:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Allow unprivileged network namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Cloud path without outside network
+        env:
+          RELAY_SIM_ISOLATION: required
+        run: u30air/tests/relay/run.sh
+
+  # Compiles the app's protocol sources with CryptoKit and Network, so it needs macOS.
+  protocol:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Compiler version
+        run: xcrun swiftc --version
+      - name: iOS client against the gateway
+        env:
+          PROTOCOL_STRICT: '1'
+        run: u30air/tests/protocol/run.sh
+
+  bench:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Simulated calls and faults
+        run: u30air/tests/bench/run.sh --auto 60

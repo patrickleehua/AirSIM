@@ -2,6 +2,8 @@
 # iOS client <-> U30 Air gateway contract, simulated on this computer only.
 #   run.sh           everything must pass; there are no known gaps
 #   run.sh --update  rewrite fixtures/ios-client.json from the iOS sources
+# The live iOS client needs macOS and a free port 7580. Without them it is reported
+# as skipped; PROTOCOL_STRICT=1 makes that a failure.
 # Nothing is written to iOS/, module/ or u30air/gateway/: tests are overlaid.
 set -eu
 PROTOCOL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -20,6 +22,9 @@ if [ "$(uname -s)" = Darwin ] && command -v xcrun >/dev/null && xcrun --find swi
   [ "${1:-}" != --update ] || cp "$TMP/ios-client.json" "$PROTOCOL_DIR/fixtures/ios-client.json"
   cmp "$TMP/ios-client.json" "$PROTOCOL_DIR/fixtures/ios-client.json" ||
     { echo "iOS output changed: review it, then run $0 --update" >&2; exit 1; }
+elif [ "${PROTOCOL_STRICT:-}" = 1 ]; then
+  echo "protocol: PROTOCOL_STRICT=1 needs macOS with swiftc" >&2
+  exit 1
 else
   echo "swiftc not available: using the committed iOS fixture, without the live client"
 fi
@@ -41,7 +46,7 @@ PROTOCOL_AGENT_TEST=$TMP/agent.test
 export PROTOCOL_AGENT_TEST
 STATUS=0
 (cd "$AGENT" && go test -c -o "$PROTOCOL_AGENT_TEST" .)
-(cd "$AGENT" && "$PROTOCOL_AGENT_TEST" -test.v -test.run '^TestProtocol') || STATUS=1
+(cd "$AGENT" && "$PROTOCOL_AGENT_TEST" -test.v -test.run '^TestProtocol' -test.skip '^TestProtocolServe$') || STATUS=1
 
 cat >"$TMP/overlay.json" <<JSON
 {"Replace": {
@@ -51,5 +56,11 @@ cat >"$TMP/overlay.json" <<JSON
 }}
 JSON
 cd "$GATEWAY"
-go test -count=1 -v -overlay "$TMP/overlay.json" -run '^TestProtocol' ./internal/pairing ./internal/gateway ./cmd/airsim-mu300d || STATUS=1
+go test -count=1 -v -overlay "$TMP/overlay.json" -run '^TestProtocol' ./internal/pairing ./internal/gateway ./cmd/airsim-mu300d >"$TMP/gateway.log" 2>&1 || STATUS=1
+cat "$TMP/gateway.log"
+if grep -q -e '--- SKIP' "$TMP/gateway.log"; then
+  echo "protocol: SKIPPED, not passed:"
+  grep -B 1 -e '--- SKIP' "$TMP/gateway.log"
+  [ "${PROTOCOL_STRICT:-}" != 1 ] || STATUS=1
+fi
 exit $STATUS

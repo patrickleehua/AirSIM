@@ -6,6 +6,8 @@
 
 ## 1. 已有的模拟证据
 
+CI（`.github/workflows/u30air.yml`）运行 `test.sh`、设备检查脚本、`build.sh --verify`，以及协议对接、云端路径和约一分钟的测试台；后三项为新加，尚未在 GitHub 上运行过。仍需手动执行：上游 iOS v0.9.13 对照、20 分钟测试台、iOS 模拟器。
+
 | 项目 | 结果 | 状态 | 复现 |
 |---|---|---|---|
 | 网关与 Agent 测试，含竞态检查 | 全部通过，各有 1 项因缺离线材料跳过 | `simulated` | `u30air/scripts/test.sh` |

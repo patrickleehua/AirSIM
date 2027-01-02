@@ -205,6 +205,66 @@ func live(_ ports: [UInt16]) async {
         _ = try await sim(agent, "mode-local")
     }
 
+    // The app's own sealing, SMS key and decryption code, as after scanning the
+    // QR code of a self-hosted Relay with a phone that is already paired.
+    await step("private Relay: sealed setup, encrypted SMS and restore") {
+        let origin = try await sim(agent, "relay")["origin"] as? String ?? ""
+        try require(PrivateRelayFormat.origin(origin) == origin, "origin \(origin)")
+        func profile(_ digit: String) -> PrivateRelayProfile {
+            PrivateRelayProfile(origin: origin, deviceID: String(repeating: digit, count: 32), deviceSecret: String(repeating: digit, count: 64))
+        }
+        func registration(_ p: PrivateRelayProfile) -> AgentPushRegistration {
+            AgentPushRegistration(cloudModeEnabled: true, deviceID: p.deviceID, deviceSecret: p.deviceSecret, token: "", alertToken: "",
+                watchVoIPToken: "", watchBundleID: "", liveActivityPushToStartToken: "", bundleID: "com.example.airsim",
+                environment: "production", relayURL: p.origin, privateRelay: true)
+        }
+        func refused(_ what: String, _ body: () async throws -> Void) async throws {
+            do { try await body(); throw Failure(text: what) } catch APIError.http(409, _) {}
+        }
+        let first = profile("a"), key = E2ESMS.newKey(), keyData = key.withUnsafeBytes { Data($0) }
+        let apply = { _ = try await api.privateRelayCommand("apply", agentID: id, profile: first, registration: registration(first), smsKey: keyData) }
+        try await refused("accepted in local mode") { try await apply() }
+        _ = try await sim(agent, "mode-cloud")
+        try require(try await api.privateRelayCommand("probe") == id, "probe")
+        try await apply()
+        try await apply() // the app repeats it after every start
+        let status = try await api.pushStatus()
+        try require(status.relayURL == origin && status.preservesLocalPairing == false, "\(status)")
+        try await refused("plain registration replaced the private one") {
+            try await api.registerVoIPPush(cloudRegistration(vowlanSecret: nil, enabled: true, relay: origin))
+        }
+        _ = try await sim(agent, "text")
+        var event: [String: Any]?
+        for _ in 0..<100 where event == nil {
+            event = (try await sim(agent, "relay")["sms"] as? [[String: Any]])?.last
+            if event == nil { try await Task.sleep(for: .milliseconds(50)) }
+        }
+        guard let event, let envelope = E2ESMS.Envelope(event["e2e"]), let delivery = event["delivery_id"] as? String else {
+            throw Failure(text: "no encrypted SMS: \(String(describing: event))")
+        }
+        let sms = try E2ESMS.open(envelope, key: key, deviceID: first.deviceID, agentID: id, deliveryID: delivery)
+        try require(sms.content == "private fixture 654321" && sms.simSlot == "SIM 1" && event["content"] == nil && event["sender"] == nil, "\(sms)")
+        try require(try await api.messages().contains { $0.deliveryID == delivery }, "the LAN inbox names it differently")
+        try await api.acknowledgeMessages(ids: [delivery])
+        let second = profile("b"), stranger = PrivateRelayProfile(origin: origin, deviceID: String(repeating: "c", count: 32), deviceSecret: String(repeating: "c", count: 64))
+        try await refused("another identity took over") {
+            _ = try await api.privateRelayCommand("apply", agentID: id, profile: stranger, registration: registration(stranger), smsKey: keyData)
+        }
+        _ = try await api.privateRelayCommand("check_replace", agentID: id, profile: first, smsKey: keyData)
+        try await refused("one server cannot hold two identities of a phone") {
+            _ = try await api.privateRelayCommand("replace", agentID: id, profile: second, registration: registration(second),
+                smsKey: E2ESMS.newKey().withUnsafeBytes { Data($0) }, previousDeviceID: first.deviceID)
+        }
+        _ = try await api.privateRelayCommand("restore", agentID: id, profile: first)
+        try require(try await api.pushStatus().relayURL == "https://127.0.0.1:1", "the earlier registration did not return")
+        _ = try await sim(agent, "mode-local")
+    }
+    await step("pairing: an SMS key is offered and accepted") {
+        let result = try await SamsungPairingClient.pairManually(address: SamsungManualPairingAddress(host: host, port: String(pairPort)),
+            code: try await openWindow(), registration: cloudRegistration(vowlanSecret: secretText), offerE2E: true, transport: toLoopback)
+        try require(result.registrationConfirmed && result.e2eKey != nil, "no key")
+    }
+
     func wait(_ state: String) async throws -> CallStatus {
         var cursor = AgentEventCursor.initial
         for _ in 0..<40 {

@@ -286,6 +286,8 @@ func TestProtocolServe(t *testing.T) {
 		t.Skip("helper process for the live test")
 	}
 	a, m := protocolAgent(t)
+	relay := newFakeRelay(t) // answers registrations and keeps what it receives
+	a.push.client = relay.Client()
 	a.mu300RefreshModemWithSignal(func() *int { return nil })
 	a.mu300RefreshSMS() // the message below arrives while the Agent runs
 	writeSMSFixture(t, a, "000001", "mt", "fixture 123456")
@@ -298,6 +300,12 @@ func TestProtocolServe(t *testing.T) {
 		switch r.URL.Path {
 		case "/sim/ring":
 			m.ring("15550001111")
+		case "/sim/relay":
+			json.NewEncoder(w).Encode(map[string]any{"origin": relay.URL, "sms": relay.requests("/v1/events/sms"), "registrations": relay.requests("/v1/devices/register")})
+			return
+		case "/sim/text":
+			writeSMSFixture(t, a, "000009", "mt", "private fixture 654321")
+			a.mu300RefreshSMS()
 		case "/sim/mode-cloud", "/sim/mode-local": // as set by the owner in LuCI
 			os.Setenv("AIRSIM_MU300_MODE", strings.TrimPrefix(r.URL.Path, "/sim/mode-"))
 		}
