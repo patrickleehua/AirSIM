@@ -1,8 +1,9 @@
 #!/bin/sh
-# Reproduces an iOS defect: the closures that CallKitController.performStart hands
-# to CallKitActionCoordinator.perform change @Published state, but run off the main
-# thread. A simultaneous change on the main thread then deadlocks the app.
-# Exits 1 while the defect is present. macOS only; compiles the app's own source.
+# The closures that CallKitController.performStart hands to
+# CallKitActionCoordinator.perform change @Published state, so they must run on the
+# main thread. They did not before this branch (nor in upstream v0.9.13), and a
+# simultaneous change on the main thread then deadlocked the app.
+# Exits 1 if the defect is back. macOS only; compiles the app's own source.
 set -eu
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 TMP=$(mktemp -d /tmp/airsim-callkit.XXXXXX)

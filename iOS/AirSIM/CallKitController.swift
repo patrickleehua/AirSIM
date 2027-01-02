@@ -117,6 +117,7 @@ enum CallAnswerOrigin: Equatable, Sendable {
 
 /// CallKit 的系统事务必须先于慢速 Agent/Relay I/O 完成，系统才会及时激活
 /// AVAudioSession。后端错误单独返回，由调用方结束已建立的系统通话。
+@MainActor
 enum CallKitActionCoordinator {
     static func perform(
         prepare: () throws -> Void,
