@@ -18,9 +18,9 @@ ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < doctor.sh | tee 安装前
 
 | 结果 | 走哪条路 |
 |---|---|
-| 没有 `blockers`，或只缺音频模块、DSP 内存、固件、声卡 | 第 2 步，再做 **3A 完整安装** |
-| 内核或内核配置不匹配 | 第 2 步，再做 **3B 无声音模式**，先测配对和短信。不要为此自行换内核 |
-| 不是 U30 Air、不是 OpenWrt、AT 端口被占用 | 停止，把输出发给维护者 |
+| 没有 `blockers`，或只有 `audio-modules-missing`、`dsp-memory-not-reserved`、`dsp-firmware-missing`、`sound-card-missing` | 第 2 步，再做 **3A 完整安装** |
+| 内核或内核配置不匹配，同时显示 `no_audio_mode_possible=yes` | 第 2 步，再做 **3B 无声音模式**，先测配对和短信。不要为此自行换内核 |
+| 其他情况 | 停止，把输出发给维护者 |
 
 `clock-skew` 表示路由器时间不准，要先校时，否则无法配对。
 
