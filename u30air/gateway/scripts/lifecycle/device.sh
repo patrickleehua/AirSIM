@@ -16,7 +16,9 @@ running() { /etc/init.d/"$1" running >/dev/null 2>&1; }
 enabled() { /etc/init.d/"$1" enabled; }
 kernel() { echo "$1" > /fixture/kernel; }
 state() { /usr/lib/airsim/audio-setup --status; }
-boot_wait() { n=0; until logread 2>/dev/null | grep -q 'init complete'; do n=$((n + 1)); [ $n -lt 60 ] || fail 'boot did not finish'; sleep 1; done; sleep 3; }
+# init is done, and so is whatever our own boot steps left running in the background
+boot_wait() { init_wait; n=0; while pgrep -f /usr/lib/airsim/boot-start >/dev/null; do n=$((n + 1)); [ $n -lt 90 ] || fail 'the boot step hangs'; sleep 1; done; sleep 1; }
+init_wait() { n=0; until logread 2>/dev/null | grep -q 'init complete'; do n=$((n + 1)); [ $n -lt 60 ] || fail 'boot did not finish'; sleep 1; done; sleep 3; }
 # mode, owner, link target and content of everything except volatile directories
 tree() {
  set -- / \( -path /proc -o -path /sys -o -path /dev -o -path /tmp -o -path /fixture -o -path /test -o -path /lib/apk/db \) -prune -o
@@ -41,14 +43,15 @@ only_changed() {
  [ ! -s /tmp/other ] || { cat /tmp/other; fail "unexpected changes since $from"; }
 }
 OWNED='/usr/lib/airsim(/.*)?
-/etc/init.d/(airsim|airsim-audio-setup|airsim-device-settings|airsim-update|u30-power-policy)
-/etc/rc.d/[SK][0-9]+(airsim|airsim-audio-setup|airsim-device-settings|airsim-update|u30-power-policy)
+/etc/init.d/(airsim|airsim-audio-setup|airsim-boot-guard|airsim-device-settings|airsim-update|u30-power-policy)
+/etc/rc.d/[SK][0-9]+(airsim|airsim-audio-setup|airsim-boot-guard|airsim-device-settings|airsim-update|u30-power-policy)
 /usr/libexec/rpcd(/airsim)?
 /usr/share/(luci/menu.d|rpcd/acl.d)/luci-app-airsim.json
 /www/luci-static/resources/view/airsim(/.*)?
 /www/luci-static/resources/view
 /etc/config/airsim(.apk-new)?
 /etc/apk/world
+/mnt/mu300-disk/extra/.airsim-dsp-attempt
 /mnt/mu300-disk/extra/airsim(/.*)?
 /mnt/mu300-disk/extra/.airsim-complete-install(-6.18.67)?(/.*)?'
 STAGED='/mnt/mu300-disk/extra/airsim-audio(/.*)?
@@ -65,6 +68,7 @@ no_service() {
   ! ls /etc/rc.d/[SK]*[0-9]$s >/dev/null 2>&1 || fail "$s is enabled"
  done
  for s in airsim airsim-update u30-power-policy; do ! running $s || fail "$s is running"; done
+ [ -L /etc/rc.d/S10airsim-audio-reserve ] || ! enabled airsim-boot-guard || fail 'the boot guard has nothing to guard'
 }
 
 setup() {
@@ -81,7 +85,8 @@ setup() {
 #!/bin/sh
 case "$1" in -m) echo aarch64 ;; -r) cat /fixture/kernel ;; *) exec /bin/uname "$@" ;; esac
 SH
- printf '#!/bin/sh\necho "$*" >> /fixture/at.log\ncat /fixture/clcc 2>/dev/null || echo OK\n' > /usr/bin/mu300-at
+ # Without the broker's fifo the real command opens the modem port itself, which wedges it.
+ printf '#!/bin/sh\n[ -p /run/mu300-at/cmd ] || { echo "$*" >> /fixture/at-too-early; echo ERROR; exit 1; }\necho "$*" >> /fixture/at.log\ncat /fixture/clcc 2>/dev/null || echo OK\n' > /usr/bin/mu300-at
  printf '#!/bin/sh\necho "AirSIM DSP: reserved 9 MiB at 0xaf700000"\n' > /usr/sbin/dmesg
  printf '#!/bin/sh\ncat /fixture/model 2>/dev/null || echo u30air\n' > /opt/mu300/bin/mu300-device
  printf '#!/bin/sh\nshift\nexec "$@"\n' > /opt/mu300/busybox-bin/timeout
@@ -122,6 +127,13 @@ start_service() {
 SH
  chmod 755 /usr/sbin/uname /usr/bin/mu300-at /usr/sbin/dmesg /usr/sbin/cp /opt/mu300/bin/mu300-device /opt/mu300/busybox-bin/timeout $D/audio/bin/* /etc/init.d/mu300-*
  ln -s ../init.d/mu300-audio /etc/rc.d/S14mu300-audio
+ # The AT service answers some time after its start; the delay is set by a test.
+ cat > /etc/init.d/mu300-atd <<'SH'
+#!/bin/sh /etc/rc.common
+START=19
+start() { mkdir -p /run/mu300-at; (sleep "$(cat /fixture/at-delay 2>/dev/null || echo 0)"; rm -f /run/mu300-at/cmd; mkfifo /run/mu300-at/cmd) >/dev/null 2>&1 & }
+SH
+ chmod 755 /etc/init.d/mu300-atd; /etc/init.d/mu300-atd enable; /etc/init.d/mu300-atd start; sleep 1
  /etc/init.d/mu300-voice enable; /etc/init.d/mu300-voice start
  [ -f /etc/config/wireless ] || echo "config wifi-device 'radio0'" > /etc/config/wireless
  echo "config nikki 'config'" > /etc/config/nikki
@@ -157,6 +169,10 @@ no_audio_on() {
  [ "$(sort -u /fixture/at.log)" = '-t 3 AT+CLCC' ] || { sort -u /fixture/at.log; fail 'unexpected AT command'; }
  /usr/libexec/rpcd/airsim call status | jsonfilter -e '@.no_audio' | grep -Eqx 'true|1' || fail 'LuCI does not show the mode'
 }
+calls_refused() {
+ [ -e $NO_AUDIO ] && running airsim || fail 'the no-audio service is not running'
+ wget -q -O - http://127.0.0.1:7581/status | jsonfilter -e '@.no_audio' | grep -qx true || fail 'calls are not refused'
+}
 charger() { cat /fixture/class/power_supply/bq2560x_charger/device/u30air_3a; }
 user_data() {
  uci set airsim.main.enabled=1; uci commit airsim
@@ -173,7 +189,9 @@ after_uninstall() { from=$1; IFS='
 case "${1:?}" in
 setup) setup "$2" ;;
 boot) boot_wait ;;
-halt) echo "$(cat /fixture/boot_id)+" > /fixture/boot_id; rm -rf /tmp/run/airsim* /fixture/module /fixture/asound /tmp/status ;;
+halt) for k in /etc/rc.d/K*airsim*; do [ ! -x "$k" ] || "$k" shutdown >/dev/null 2>&1; done # as procd does on a clean reboot
+ sh "$0" power-loss ;;
+power-loss) echo "$(cat /fixture/boot_id)+" > /fixture/boot_id; rm -rf /tmp/run/airsim* /tmp/run/mu300-at /fixture/module /fixture/asound /tmp/status ;;
 
 # Full cycle on 5.4.
 install)
@@ -384,8 +402,8 @@ switch-to-no-audio)
  ok 'missing firmware and interrupted staging leave the mode on' ;;
 switch-to-audio)
  /usr/lib/airsim/activate || fail 'activate failed'
- [ ! -e $NO_AUDIO ] && [ "$(state)" = reboot_required ] && ! running airsim || fail 'the mode was not left'
- ok 'audio installed, mode left' ;;
+ [ "$(state)" = reboot_required ] && enabled airsim-audio-setup || fail 'audio is not waiting for the restart'
+ calls_refused; ok 'audio installed; no-audio mode until the restart' ;;
 switch-back)
  snapshot before
  echo '+CLCC: 1,0,0,0,0' > /fixture/clcc
@@ -394,7 +412,7 @@ switch-back)
  rm /fixture/clcc; /usr/lib/airsim/activate --without-audio || fail 'activate --without-audio failed'
  wget -q -O - http://127.0.0.1:7581/status | jsonfilter -e '@.no_audio' | grep -qx true || fail 'the service still runs with audio'
  IFS='
-'; set -f; only_changed before "$D/airsim/data(/no-audio)?"; unset IFS; set +f
+'; set -f; only_changed before "$D/airsim/data(/no-audio|/no-audio-return)?" $D/.airsim-dsp-attempt; unset IFS; set +f
  ok 'an installed audio extension is left as it is' ;;
 switched-back)
  [ ! -e /fixture/asound ] && running airsim || fail 'audio was prepared at boot'
@@ -405,5 +423,95 @@ switched-back)
  pkg del luci-app-airsim || fail 'uninstall failed'
  after_uninstall base
  ok 'both directions work, and uninstalling restores the device' ;;
+# A router that resets while the DSP starts, seconds after it started, or while memory is reserved.
+armed) for s in ${2:-}; do touch "/fixture/$s-reset"; done; rm -f /fixture/dsp.log; echo 600 > /fixture/settle ;;
+hanging) n=0; until [ -e "/fixture/$2-hangs" ]; do n=$((n + 1)); [ $n -lt 60 ] || fail "no $2 in this boot"; sleep 1; done; rm "/fixture/$2-hangs" ;;
+blocked)
+ n=$(grep -c "^$2 " /fixture/dsp.log); [ "$n" = "$3" ] || { cat /fixture/dsp.log; fail "$2 ran $n times, not $3"; }
+ [ "$(state)" = failed ] || fail "state $(state)"
+ ! enabled airsim-audio-setup && ! running airsim || fail 'the next boot tries again'
+ logread | grep airsim | grep -q 'did not survive' || fail 'no reason in the system log'
+ running mu300-voice && enabled mu300-voice || fail 'voice service not restored'
+ for f in $CONFIGS; do cmp -s "$f" "/fixture/configs-base/${f##*/}" || fail "$f changed"; done
+ # An upgrade is no permission to try again.
+ pkg add --force-reinstall /test/r1.apk >/dev/null && fail 'the package script tried again'
+ [ "$(grep -c "^$2 " /fixture/dsp.log)" = "$3" ] || fail 'the package script started the DSP'
+ rm -f /fixture/*-reset; ok "$2 was not repeated" ;;
+still-off) n=$(grep -c '^start ' /fixture/dsp.log); [ "$n" = 1 ] && ! running airsim || fail "$n DSP starts"; ok 'the next boots leave it alone' ;;
+retry) /usr/lib/airsim/activate || fail 'an explicit activate was refused'; ok 'explicit retry accepted' ;;
+settled) echo 3 > /fixture/settle; /etc/init.d/airsim-boot-guard restart; sleep 14
+ [ ! -e $D/.airsim-dsp-attempt ] || fail 'the boot never counts as stable'; ok 'stable' ;;
+starts) n=$(grep -c "^start $(cat /fixture/boot_id)\$" /fixture/dsp.log); [ "$n" = "$2" ] || { cat /fixture/dsp.log; fail "$n DSP starts in this boot"; }
+ running airsim || fail 'not running'; ok "$n DSP start in this boot" ;;
+loop-end) pkg del luci-app-airsim || fail 'uninstall failed'; after_uninstall base /etc/airsim-power.conf; [ ! -e $D/.airsim-dsp-attempt ] || fail 'record left'; ok 'removed' ;;
+
+# Out of no-audio mode: it ends when audio is ready, not when a restart is needed.
+pending)
+ pkg add /test/r1.apk >/dev/null; /usr/lib/airsim/activate; pkg del luci-app-airsim >/dev/null
+ kernel 7.3.8; pkg add /test/r1.apk >/dev/null 2>&1; kernel 5.4.254-gb50db5b6224c
+ /usr/lib/airsim/activate --without-audio && user_data || fail 'no-audio mode failed'
+ /usr/lib/airsim/activate || fail 'activate failed'
+ [ "$(state)" = reboot_required ] && enabled airsim-audio-setup || fail 'audio is not waiting for the restart'
+ calls_refused; ok 'waiting for the restart, calls still refused' ;;
+pending-upgrade) pkg add /test/r2.apk || fail 'upgrade failed'
+ [ "$(state)" = reboot_required ] && enabled airsim-audio-setup || fail 'the upgrade dropped the waiting audio'
+ calls_refused; touch /fixture/start-fails; ok 'upgrade keeps both' ;;
+pending-failed)
+ [ "$(grep -c '^start ' /fixture/dsp.log)" = 1 ] || fail 'the DSP was not tried once'
+ rm /fixture/start-fails; calls_refused; running mu300-voice || fail 'voice service not running'
+ ! enabled airsim-audio-setup || fail 'tries again at every boot'; check_user_data
+ /usr/lib/airsim/activate || fail 'second attempt refused'; calls_refused; ok 'back in no-audio mode; a new attempt waits' ;;
+back) [ "$(grep -c '^start ' /fixture/dsp.log)" = "$2" ] || { cat /fixture/dsp.log; fail 'the DSP was started again'; }
+ calls_refused; check_user_data; running mu300-voice && ! enabled airsim-audio-setup || fail 'not back to normal'
+ rm -f /fixture/*-reset; ok 'the router reset; no-audio mode is back' ;;
+pending-ready) [ ! -e $NO_AUDIO ] && [ "$(state)" = ready ] && running airsim || fail 'the mode did not end'
+ wget -q -O - http://127.0.0.1:7581/status | jsonfilter -e '@.no_audio' | grep -qx false || fail 'calls still refused'; ok 'mode ended when audio was ready' ;;
+
+# A late AT service, and a lock left by a power cut.
+late)
+ pkg add /test/r1.apk || fail 'install failed'; user_data; rm -f /fixture/dsp.log /fixture/at-too-early
+ mkdir -p $D/.airsim-complete-install/lock; : > $D/.airsim-complete-install/lock/boot; : > $D/.airsim-complete-install/lock/pid
+ echo 25 > /fixture/at-delay; ok 'waiting AT service and an empty lock' ;;
+late-init) init_wait; [ ! -p /run/mu300-at/cmd ] || fail 'the boot waited for the AT service'; ok 'the boot was not held up' ;;
+late-ready)
+ [ "$(state)" = ready ] && running airsim || { cat /tmp/airsim-audio-setup.log; fail "state $(state), service off"; }
+ [ ! -e /fixture/at-too-early ] || fail 'AT command before the broker was ready'
+ [ "$(grep -c '^start ' /fixture/dsp.log)" = 1 ] || fail 'DSP starts'; rm /fixture/dsp.log; ok 'ready, one DSP start' ;;
+
+# Uninstalling with a call.
+hangup)
+ pkg add /test/r1.apk >/dev/null; kernel 7.3.8; /usr/lib/airsim/activate --without-audio || fail 'start failed'; user_data
+ removal() { # CALL OWN: the modem and the service report this call
+  echo '+CLCC: 1,0,0,0,0' > /fixture/clcc; rm -f /fixture/call-actions
+  printf '{"version":"x","no_audio":true,"agent":{"reachable":true},"audio":{"active":%s},"call_active":true,"calls":{"available":true,"calls":[{"id":"%s","state":"active","direction":"%s"}]}}' "$2" "$1" "$3" > /fixture/calls.json
+  /etc/init.d/airsim stop; sleep 1; /etc/init.d/airsim start; sleep 3
+  pkg del luci-app-airsim > /tmp/out.log || fail 'removal did not finish'; cat /tmp/out.log
+  ! pgrep -f airsim-mu300d >/dev/null && [ ! -e /usr/lib/airsim/activate ] || fail 'not removed'
+ }
+ again() { rm -f /fixture/clcc /fixture/calls.json /fixture/hangup-fails; pkg add /test/r1.apk >/dev/null 2>&1; /usr/lib/airsim/activate --without-audio >/dev/null || fail 'reinstall failed'; }
+ mkdir -p $D/airsim/data/mu300-calls; echo '{"version":1,"records":{"a":{"call_id":"mu300-dialled","status":"confirmed"}}}' > $D/airsim/data/mu300-calls/operations.json
+ removal mu300-dialled false outgoing; grep -q '"hangup","call_id":"mu300-dialled"' /fixture/call-actions || fail 'own call not ended'
+ [ ! -e /fixture/clcc ] && ! grep -qi 'still connected' /tmp/out.log || fail 'wrong report'
+ again; removal mu300-answered true incoming; grep -q mu300-answered /fixture/call-actions || fail 'answered call not ended'
+ again; removal mu300-other false incoming; [ ! -e /fixture/call-actions ] || fail 'ended a call that is not AirSIM'"'"'s'
+ grep -q 'not started by AirSIM' /tmp/out.log && grep -q 'STILL CONNECTED' /tmp/out.log || fail 'not reported'
+ again; touch /fixture/hangup-fails; removal mu300-dialled false outgoing
+ grep -q 'STILL CONNECTED' /tmp/out.log || fail 'unconfirmed hangup not reported'
+ rm -f /fixture/clcc /fixture/calls.json /fixture/hangup-fails; after_uninstall base; ok 'own calls end, others are reported' ;;
+
+# After a failed setup the device's voice service runs again.
+voice)
+ pkg add /test/r1.apk || fail 'install failed'; touch /fixture/start-fails; ok 'staged' ;;
+voice-failed)
+ [ "$(state)" = failed ] || fail "state $(state)"
+ /usr/lib/airsim/activate > /tmp/out.log 2>&1 && fail 'activate accepted'; cat /tmp/out.log
+ running mu300-voice && enabled mu300-voice || fail 'off left the voice service stopped'
+ rm /fixture/start-fails; /usr/lib/airsim/activate || fail 'retry refused'
+ [ "$(state)" = reboot_required ] || fail 'the retry is broken'; ok 'off restores the voice service; a retry works' ;;
+voice-pending)
+ /usr/lib/airsim/activate --without-audio || fail 'no-audio mode failed'
+ running mu300-voice && enabled mu300-voice || fail 'no-audio mode left the voice service stopped'
+ [ ! -e $D/airsim-audio ] || fail 'the unused extension stays'
+ user_data; pkg del luci-app-airsim || fail 'uninstall failed'; after_uninstall base; ok 'no-audio mode restores the voice service' ;;
 *) fail "unknown step $1" ;;
 esac

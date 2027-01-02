@@ -2,6 +2,6 @@
 # Runs after early reservation and before the normal AirSIM service.
 START=97
 boot() {
- /usr/lib/airsim/audio-setup --resume > /tmp/airsim-audio-setup.log 2>&1
+ /usr/lib/airsim/boot-start resume > /tmp/airsim-audio-setup.log 2>&1 < /dev/null &
 }
 start() { :; }

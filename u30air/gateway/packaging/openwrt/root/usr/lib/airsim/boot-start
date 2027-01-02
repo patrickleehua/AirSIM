@@ -1,0 +1,26 @@
+#!/bin/sh
+# Started in the background by our boot steps, so the boot itself never waits. The
+# AT service is ready some time after init; until then a command would open the
+# modem port directly and block it. Waits at most five minutes, then tries once.
+#   boot-start resume | service
+set -u
+export PATH="/usr/lib/airsim/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin:/opt/mu300/busybox-bin"
+NO_AUDIO=/mnt/mu300-disk/extra/airsim/data/no-audio
+uptime_s() { cut -d. -f1 /proc/uptime; }
+broker() { [ -p /run/mu300-at/cmd ] && { [ ! -e /run/mu300-radio-freeze ] || [ -p /run/mu300-at4/cmd ]; }; }
+answers() { mu300-at -t 3 AT+CLCC 2>/dev/null | tr -d '\r' | grep -qx '[[:space:]]*OK[[:space:]]*'; }
+if /usr/lib/airsim/dsp-guard blocked; then /usr/lib/airsim/audio-setup --give-up; exit; fi
+end=$(($(uptime_s) + 300))
+until broker && answers; do
+ if [ "$(uptime_s)" -ge "$end" ]; then
+  logger -t airsim 'The AT service did not answer within five minutes.'
+  broker || exit 1
+  break
+ fi
+ sleep 3
+done
+case ${1:-} in
+ resume) exec /usr/lib/airsim/audio-setup --resume ;;
+ service) ! /etc/init.d/airsim enabled || exec /etc/init.d/airsim start ;;
+ *) exit 2 ;;
+esac

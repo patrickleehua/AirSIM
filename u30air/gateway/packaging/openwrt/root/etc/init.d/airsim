@@ -3,6 +3,12 @@ START=98
 STOP=9
 USE_PROCD=1
 
+# The preparation can take minutes; later boot steps, the platform's own "this boot
+# is good" among them, must not wait for it.
+boot() {
+	/usr/lib/airsim/boot-start service > /tmp/airsim-start.log 2>&1 < /dev/null &
+}
+
 start_service() {
 	. /lib/functions.sh
 	config_load airsim

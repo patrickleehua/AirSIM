@@ -83,7 +83,7 @@ for cmd in amixer aplay arecord; do
 	cp "$HERE/packaging/openwrt/alsa-wrapper" "$STAGE/usr/lib/airsim/bin/$cmd"
 done
 find "$STAGE" -type d -exec chmod 755 {} +
-chmod 755 "$STAGE/usr/lib/airsim/dashboard-setup"
+chmod 755 "$STAGE/usr/lib/airsim/dashboard-setup" "$STAGE/usr/lib/airsim/dsp-guard" "$STAGE/usr/lib/airsim/boot-start" "$STAGE/etc/init.d/airsim-boot-guard"
 chmod 755 "$STAGE/etc/init.d/airsim" "$STAGE/usr/libexec/rpcd/airsim" "$STAGE/usr/lib/airsim/prepare" "$STAGE/usr/lib/airsim/bin/"* "$STAGE/usr/lib/airsim/airsim-"*
 chmod 755 "$STAGE/etc/init.d/airsim-update" "$STAGE/etc/init.d/airsim-device-settings" "$STAGE/etc/init.d/u30-power-policy"
 if [ -n "$(find "$STAGE" -name 'agdsp*' ! -name agdsp_access.ko)" ]; then echo 'Refusing to package DSP firmware' >&2; exit 1; fi

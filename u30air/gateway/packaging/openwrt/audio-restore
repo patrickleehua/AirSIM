@@ -2,6 +2,7 @@
 # Undo stage-device.sh without its kernel, firmware and idle requirements: only
 # files and links are touched. A path is restored only while it still holds what
 # staging put there (or nothing); anything the user changed is kept and reported.
+# --unfinished: only if call audio is not ready; a finished installation stays.
 # Exit 0: restored and backup removed. Exit 3: something was kept, so is the backup.
 set -eu
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin:/opt/mu300/busybox-bin"
@@ -97,7 +98,7 @@ undo() {
  rm -f "$STATE/staged-boot" "$STATE/staging" "$STATE/created-dirs"
 }
 main() {
- undo
+ if [ "${1:-}" != --unfinished ] || [ "$(cat "$STATE/status" 2>/dev/null)" != ready ]; then undo; fi
  if [ -e "$VOICE" ]; then
   rm -f "$VOICE"
   if [ -x /etc/init.d/mu300-voice ]; then
@@ -109,4 +110,4 @@ main() {
  [ ! -d "$SAVE" ] || say "backup kept in $SAVE; after reviewing it, run: sh $SAVE/audio-restore"
  exit 3
 }
-main
+main "$@"

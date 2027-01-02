@@ -70,7 +70,7 @@ run_suite() {
    echo 'RESULT stage: pass'; return ;;
   lifecycle)
    NODE_IMAGE=$NODE_IMAGE OPENWRT_IMAGE=$OPENWRT_IMAGE sh "$GW/scripts/lifecycle.test.sh" "$WORK"
-   echo 'RESULT lifecycle: pass (7 scenarios: full cycle, failed install, changed files, interruption, 6.18, no-audio mode, switching modes)'; return ;;
+   echo 'RESULT lifecycle: pass (13 scenarios)'; return ;;
   node) image=$NODE_IMAGE ;;
   *) image=$GO_IMAGE ;;
  esac

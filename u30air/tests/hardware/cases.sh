@@ -188,7 +188,38 @@ case_at_stranger() { proc "$r" 402 1 MyHomeWifi /dev/stty_nr2 /root/MyHomeWifi 1
     want at_owner=conflict at_port_stty_nr2=mu300-atd,other:pid=402; }
 case_port_conflict() { proc "$r" 500 1 nginx 'socket:[8001]' nginx; listen "$r" 2185 8001; doctor
     want tcp_8581=other:pid=500 tcp_8580=free verdict=stop blockers=port-8581-in-use; }
+# installed ROOT STATUS: the package, switched on and running, with this state of the audio setup
+installed() {
+    proc "$1" 610 1 airsim-agent '' /usr/lib/airsim/airsim-agent
+    put "$1/etc/config/airsim" "config service 'main'
+	option enabled '1'"
+    put "$1/etc/init.d/airsim" '#!/bin/sh'; ln -sf ../init.d/airsim "$1/etc/rc.d/S98airsim"
+    printf 'P:luci-app-airsim\nV:0.1.0-r31\n' >> "$1/lib/apk/db/installed"
+    put "$1/proc/sys/kernel/random/boot_id" 11111111-aaaa-bbbb-cccc-222222222222
+    [ -z "$2" ] || put "$1/mnt/mu300-disk/extra/.airsim-complete-install/status" "$2"
+}
+bridge() { proc "$1" 600 1 airsim-mu300d 'socket:[9001]' /usr/lib/airsim/airsim-mu300d; listen "$1" 2184 9001; }
+case_setup_failed() { installed "$r" failed; bridge "$r"; doctor
+    want airsim_audio_setup_5_4=failed verdict=action-needed todo=audio-setup-failed audio_items=audio-setup-failed; says '通话声音的准备失败'; }
+case_setup_preparing() { installed "$r" preparing; bridge "$r"; doctor; want verdict=action-needed todo=audio-setup-preparing; }
+case_setup_restart() { installed "$r" reboot_required; doctor; want verdict=action-needed todo=audio-restart-needed; }
+case_setup_missing() { installed "$r" ''; bridge "$r"; doctor; want verdict=action-needed todo=audio-setup-not-ready; }
+case_setup_other_kernel() { installed "$r" ''; bridge "$r"   # ready, but for the kernel that is not running
+    put "$r/mnt/mu300-disk/extra/.airsim-complete-install-6.18.67/status" ready; doctor; want todo=audio-setup-not-ready; }
+case_setup_ready() { installed "$r" ready; bridge "$r"
+    put "$r/mnt/mu300-disk/extra/.airsim-dsp-attempt" 'returned 11111111-aaaa-bbbb-cccc-222222222222 90'; doctor
+    want airsim_switched_on=yes airsim_audio_start=settling verdict=ready-for-call-test todo=none; }
+case_start_interrupted() { installed "$r" failed
+    put "$r/mnt/mu300-disk/extra/.airsim-dsp-attempt" 'starting 99999999-aaaa-bbbb-cccc-222222222222 90'; doctor
+    want airsim_audio_start=interrupted verdict=action-needed todo=audio-start-interrupted; says '意外重启'
+    ! grep -q 99999999-aaaa "$W/out/$C.txt" || bad 'printed a boot id'; }
+case_not_running() { installed "$r" ready; rm -rf "$r/proc/610"; printf "config service 'main'\n\toption enabled '0'\n" > "$r/etc/config/airsim"; doctor
+    want airsim_switched_on=no airsim_running=no verdict=action-needed todo=airsim-not-running; }
+case_half_running() { installed "$r" ready; doctor; want verdict=action-needed todo=airsim-not-running; }   # the Agent alone
+case_no_audio_stopped() { put "$r/proc/sys/kernel/osrelease" 7.3.8; no_audio; installed "$r" ''; rm -rf "$r/proc/610"; doctor
+    want verdict=action-needed todo=airsim-not-running audio_items=kernel-unsupported; }
 case_installed() {
+    put "$r/mnt/mu300-disk/extra/.airsim-complete-install/status" ready; proc "$r" 610 1 airsim-agent '' /usr/lib/airsim/airsim-agent
     proc "$r" 600 1 airsim-mu300d 'socket:[9001] socket:[9002] /dev/snd/pcmC1D53p' /usr/lib/airsim/airsim-mu300d
     listen "$r" 2184 9001; listen "$r" 2186 9002
     put "$r/etc/init.d/airsim" '#!/bin/sh'; ln -s ../init.d/airsim "$r/etc/rc.d/S98airsim"; put "$r/usr/lib/airsim/VERSION" 0.1.0-r31

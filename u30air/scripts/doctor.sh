@@ -437,13 +437,17 @@ pkg() {
     pick "$_v" '[0-9]{1,4}(\.[0-9]{1,4}){0,4}([._~-][a-z]{0,6}[0-9]{1,4}){0,3}' yes
 }
 
+switched_on() { sed "s/'//g" "$R/etc/config/airsim" | grep -Eq '^[[:space:]]*option enabled 1$'; }
 services() {
     section 'AirSIM'
-    kv airsim_package "$(pkg luci-app-airsim)"
+    PACKAGE=$(pkg luci-app-airsim)
+    kv airsim_package "$PACKAGE"
     kv airsim_version "$(pick "$(first "$R/usr/lib/airsim/VERSION")" '[0-9]+\.[0-9]+\.[0-9]+(-[a-z]{1,8}[0-9.]{1,6}){0,3}')"
     kv airsim_service "$(yn [ -e "$R/etc/init.d/airsim" ])"
     kv airsim_enabled "$(yn enabled airsim)"
+    kv airsim_switched_on "$(yn switched_on)"
     kv airsim_running "$(yn running airsim-mu300d airsim-agent)"
+    SERVING=$(yn eval 'running airsim-mu300d && running airsim-agent')
     # the owner's no-audio mode: one file, in a directory only root can look into
     _data=$R/mnt/mu300-disk/extra/airsim/data
     NO_AUDIO=$(yn eval '[ -e "$_data/no-audio" ] || [ -L "$_data/no-audio" ]')
@@ -453,6 +457,18 @@ services() {
         downloading_firmware staging reboot_required preparing ready failed)"
     kv airsim_audio_setup_6_18 "$(word "$(first "$R/mnt/mu300-disk/extra/.airsim-complete-install-6.18.67/status")" \
         downloading_firmware staging reboot_required preparing ready failed)"
+    SETUP_DIR=$R/mnt/mu300-disk/extra/.airsim-complete-install
+    [ "$KREL" != "$K618" ] || SETUP_DIR=$SETUP_DIR-6.18.67
+    SETUP=$(word "$(first "$SETUP_DIR/status")" reboot_required preparing ready failed)
+    # the record of a DSP start or memory reservation: of this boot it is normal, of another one that boot died
+    START=none
+    _f=$R/mnt/mu300-disk/extra/.airsim-dsp-attempt
+    if [ -e "$_f" ] || [ -L "$_f" ]; then
+        START=interrupted
+        _boot=$(first "$R/proc/sys/kernel/random/boot_id")
+        case $(first "$_f") in *" $_boot "*) [ -z "$_boot" ] || START=settling ;; esac
+    fi
+    kv airsim_audio_start "$START"
     kv airsim_custom_prepare "$(yn [ -e "$R/etc/airsim/prepare.local" ])"
     kv mu300_voice_service "$(yn [ -e "$R/etc/init.d/mu300-voice" ])"
 
@@ -513,12 +529,18 @@ explain() {
         dsp-memory-not-reserved) echo '音频驱动已在，但 DSP 内存没有预留完整：需要重启一次。' ;;
         dsp-firmware-missing) echo '缺少 DSP 固件 agdsp.bin：没有它双向无声。需要你自己提供。' ;;
         dsp-profiles-missing) echo '6.18 方案还需要 audio_structure、dsp_vbc、cvs 三个参数文件。' ;;
+        audio-start-interrupted) echo '上次启动通话声音时路由器意外重启或断电，已停止自动启动。确认后运行 /usr/lib/airsim/activate 重试。' ;;
+        audio-setup-failed) echo '通话声音的准备失败，现在不能打电话：运行 /usr/lib/airsim/activate 会再试一次并显示原因。' ;;
+        audio-setup-preparing) echo '通话声音正在准备：等两分钟再检查；一直不变就重启一次。' ;;
+        audio-restart-needed) echo '音频扩展已装好，需要重启一次路由器。' ;;
+        audio-setup-not-ready) echo '软件包已安装，但当前内核还没有准备通话声音：运行 /usr/lib/airsim/activate。' ;;
+        airsim-not-running) echo 'AirSIM 服务没有完整运行：在 LuCI 的 AirSIM 页面启动服务，再检查一次。' ;;
         sound-card-missing) echo '文件齐全，但通话声卡还没有启动。' ;;
     esac
 }
 
 # audio_only ITEM: it stands in the way of call audio only, not of pairing, status and SMS
-audio_only() { case $1 in kernel-*|audio-modules-missing|dsp-*|sound-card-missing|pcm-in-use) return 0 ;; esac; return 1; }
+audio_only() { case $1 in kernel-*|audio-*|dsp-*|sound-card-missing|pcm-in-use) return 0 ;; esac; return 1; }
 # pick_items audio|other LIST: that part of a comma-separated list
 pick_items() {
     _kind=$1; _rest=; _old=$IFS; IFS=,
@@ -537,6 +559,20 @@ verdict() {
         [ "$FW" = present ] || todo dsp-firmware-missing
         [ "$PROFILE" != u30-6.18.67 ] || [ "$PROFILES" = 3 ] || todo dsp-profiles-missing
         [ "$CARD" = yes ] && [ "$PCMS" = 2 ] || todo sound-card-missing
+        if [ "$PACKAGE" != none ] && [ "$NO_AUDIO" != yes ]; then
+            case $START:$SETUP in
+                interrupted:*) todo audio-start-interrupted ;;
+                *:ready) ;;
+                *:failed) todo audio-setup-failed ;;
+                *:preparing) todo audio-setup-preparing ;;
+                *:reboot_required) todo audio-restart-needed ;;
+                *) todo audio-setup-not-ready ;;
+            esac
+        fi
+    fi
+    # installed and prepared, or wanted without audio: then it has to run
+    if [ "$PACKAGE" != none ] && { [ "$NO_AUDIO" = yes ] || { [ "$SETUP" = ready ] && [ "$START" != interrupted ]; }; }; then
+        [ "$SERVING" = yes ] || todo airsim-not-running
     fi
     _audio=$(pick_items audio "$STOPS,$TODO")
     _possible=no; [ -n "$(pick_items other "$STOPS")" ] || _possible=yes

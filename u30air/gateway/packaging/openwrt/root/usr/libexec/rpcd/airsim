@@ -139,7 +139,10 @@ call)
 			case "$setup" in
 			 ready) ;;
 			 reboot_required) printf '%s\n' '{"error":"音频组件已安装，请重启进入 OpenWrt 一次，系统会自动完成准备。"}'; exit 0 ;;
-			 *) printf '%s\n' '{"error":"音频安装准备尚未完成，请先检查安装结果。"}'; exit 0 ;;
+			 *) if /usr/lib/airsim/dsp-guard blocked; then
+				printf '%s\n' '{"error":"上次启动通话声音时路由器意外重启，已停止自动启动。确认后由 root 运行 /usr/lib/airsim/activate 重试，或加 --without-audio 只用短信。"}'; exit 0
+			    fi
+			    printf '%s\n' '{"error":"音频安装准备尚未完成，请先检查安装结果。"}'; exit 0 ;;
 			esac
 		fi
 		if ! uci set airsim.main.enabled=1 || ! uci commit airsim || ! /etc/init.d/airsim enable; then
