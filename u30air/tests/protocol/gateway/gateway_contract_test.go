@@ -75,9 +75,9 @@ func TestProtocolIOSPathsAgainstAllowList(t *testing.T) {
 		}
 	}
 	sort.Strings(refused)
-	// Diagnostics, device-side recording and destructive SMS cleanup. No LAN
+	// The debug log, device-side recording and destructive SMS cleanup. No LAN
 	// call or SMS needs them.
-	want := "/api/calls/audio/record /api/debug /api/debug/clear /api/feedback /api/sms/clear-module"
+	want := "/api/calls/audio/record /api/debug /api/debug/clear /api/sms/clear-module"
 	if len(paths) < 20 || strings.Join(refused, " ") != want {
 		t.Errorf("%d iOS paths, refused: %s", len(paths), strings.Join(refused, " "))
 	}

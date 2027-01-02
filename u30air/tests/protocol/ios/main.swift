@@ -164,6 +164,8 @@ func live(_ ports: [UInt16]) async {
     await step("status: modem, push, SMS status and event snapshots decode") {
         _ = try await api.health(); _ = try await api.modemStatus(); _ = try await api.pushStatus()
         _ = try await api.smsStatus(); _ = try await api.callStatus(); _ = try await api.audioHostConfig()
+        let feedback = try await api.feedbackSnapshot()
+        try require(feedback.runtimeProfile == "mu300-openwrt" && feedback.audio?.telecomState == "idle", "\(feedback)")
         let event = try await api.waitForAgentEvent(after: AgentEventCursor.initial)
         try require(event.smsPending == 1 && event.simSlots?.count == 1, "\(event)")
     }
@@ -184,6 +186,15 @@ func live(_ ports: [UInt16]) async {
         } catch let APIError.http(_, detail) {
             let shown = SMSSubmissionFeedback.make(detail: detail ?? "", recipient: "15550001111", startedAt: Date(), now: Date())
             try require(shown.kind == .failed && shown.message.contains("两分钟内已发送过相同内容，本次未发送"), "iOS shows: \(shown.message)")
+        }
+        let long = try await api.sendSMS(to: "15550001111", message: String(repeating: "长短信", count: 50), simAccount: slots.first?.id)
+        try require(long.sent && long.segments == 3, "\(long)")
+        for text in ["fixture 😀", String(repeating: "长", count: 671)] { // no router codec here, so no emoji
+            do { _ = try await api.sendSMS(to: "15550001111", message: text, simAccount: slots.first?.id); throw Failure(text: "sent") }
+            catch let APIError.http(_, detail) {
+                let shown = SMSSubmissionFeedback.make(detail: detail ?? "", recipient: "15550001111", startedAt: Date(), now: Date())
+                try require(shown.kind == .failed && shown.retryAfter == nil && shown.message.contains("短信未发送："), "iOS shows: \(shown.message)")
+            }
         }
     }
     await step("push refresh: same phone only, never in local mode") {
@@ -285,6 +296,7 @@ func live(_ ports: [UInt16]) async {
         try require(early == .pending, "\(early)")
         let active = try await wait("active").active
         try require(active?.id == call.callID && active?.androidID == call.callID, "identity changed")
+        try require(active?.connectedAt != nil && active?.physicalSIMSlotIndex == 0, "no answer time or SIM slot")
         try await api.warmAudioHost(); try await api.setAudioHostEnabled(true)
     }
     await step("PCM: real iOS transport, both directions, 8 kHz s16le") {
