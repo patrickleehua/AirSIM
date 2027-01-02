@@ -4,8 +4,17 @@
 
 ## 状态
 
-- 已验证：网关自带的全部测试、可重复的 ARM64 构建、安装包签名和内容检查，程序在无硬件的 OpenWrt 25.12.6 容器中安全退出，以及用模拟硬件完成的安装、重启、升级、失败安装和卸载流程。
-- 未验证：任何真机行为，包括安装、通话、短信、双向音频、升级和卸载。
+版本 `0.1.0-r32`：上游 r31 加本仓库的修复。**没有在真机上运行过。**
+
+- 已通过模拟测试：网关、iOS 协议、云端路径、安装到卸载的全过程，以及可重复的 ARM64 构建。明细见 [测试报告](../docs/u30-air/TEST_REPORT.md)。
+- 未验证：任何真机行为，包括安装、通话、短信和双向音频。
+
+| 想做什么 | 看哪里 |
+| --- | --- |
+| 装到路由器上试用 | [安装指南](../docs/u30-air/INSTALL.md) |
+| 手边没有路由器，用 Mac 和 iPhone 先测 App | [iPhone 测试](../docs/u30-air/IOS_TESTING.md) |
+| 锁屏来电和异地使用 | [远程设置](../docs/u30-air/REMOTE_SETUP.md) |
+| 确认内核能不能通话 | [兼容性](../docs/u30-air/COMPATIBILITY.md) |
 
 ## 使用
 
@@ -18,6 +27,7 @@ u30air/scripts/build.sh --verify           # 构建两次并比较 SHA-256
 
 u30air/scripts/fetch-inputs.sh --package   # 打包输入
 u30air/scripts/build.sh --apk              # 生成 OpenWrt 安装包
+u30air/scripts/kit.sh                      # 把安装包、检查脚本和指南打成一个压缩包
 ```
 
 结果默认写入 `~/.cache/u30air`，可用 `U30AIR_OUT` 修改。下载的文件放在 `gateway/` 内并已被 Git 忽略；如需放到别处，使用 `fetch-inputs.sh --dest DIR`，并在构建和测试时设置 `U30AIR_INPUTS=DIR`。

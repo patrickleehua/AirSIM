@@ -12,6 +12,9 @@
 | ARM64 构建可复现 | 两次全新构建哈希一致 | `simulated` | `u30air/scripts/build.sh --verify` |
 | iOS 协议对接 | 真实 iOS 协议源码经本机回环连接网关：配对、鉴权、来去电、DTMF、短信、双向 PCM 通过。基带和 DSP 为模拟 | `simulated` | `u30air/tests/protocol/run.sh` |
 | 云端路径 | 真实 Relay 源码与 Agent 经本机 HTTPS/WSS 连接：注册、心跳、来电推送、接听、挂断、拨号、短信、云端 PCM 数据、重放、错误凭据、Relay 重启、过期通话通过。APNs、iPhone、基带和 DSP 为模拟 | `simulated` | `u30air/tests/relay/run.sh` |
+| 上游 iOS v0.9.13 | 用它的协议源码和 Relay 源码重跑上面两项：配对、通话、双向 PCM、短信和云端路径兼容。新增的自建 Relay 扫码同步接口不支持 | `simulated` | 手动执行，2027-01-02 |
+| Mac 测试台 | 真实网关与 Agent、模拟基带和声音：双向通话、断线、Agent 重启、重叠音频、AT 错误和短信，无残留通话或音频。另有一次 20 分钟、180 个场景的运行，资源没有增长（早于“音频随通话结束”的修复，之后只重跑了约一分钟的版本） | `simulated` | `u30air/tests/bench/run.sh --auto` |
+| iOS 模拟器 | 未修改的 App 连接测试台：配对、在线、拨出、来电显示、挂断、短信收发通过。声音和接听后的保持无法判断 | `simulated` | 见 [IOS_TESTING.md](IOS_TESTING.md) |
 | 设备检查脚本 | 35 个用例通过，确认不写入、不输出个人标识 | `simulated` | `u30air/tests/hardware/run.sh` |
 | 安装生命周期 | 真实 apk 与 procd、模拟硬件，13 个场景：完整安装到卸载、安装失败、用户改过文件、中途断电、6.18、无声音模式、两种模式互相切换、启动 DSP 或预留内存时重启（5.4 与 6.18）、等待重启时保持无声音模式、AT 服务迟到与残留锁、通话中卸载、失败后恢复原厂语音服务。自有清单以外的文件与网络、防火墙、Nikki 配置无变化 | `simulated` | `u30air/scripts/test.sh lifecycle` |
 | 无声音模式 | 局域网、云端命令和 LuCI 的拨号与接听都被拒绝，模拟基带没有收到 `ATD` 或 `ATA` | `simulated` | `u30air/scripts/test.sh plugin agent lifecycle` |

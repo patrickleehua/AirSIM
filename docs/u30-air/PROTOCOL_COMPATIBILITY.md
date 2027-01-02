@@ -2,7 +2,7 @@
 
 日期：2027-01-02。本文只有源码审阅和本机模拟结果，**没有任何真机结果**。
 
-结论：当前 iOS App 无需改动，即可在局域网内与导入的 R31+develop 网关（`8481a32`）配对、控制通话、传输双向 PCM 并收发短信。手动 IP 配对可以直接用于 PoC。开始前必须先校准 U30 Air 的时钟。T02 发现的六处差异（G1 至 G6）都已在网关修复，不需要改 iOS。
+结论：当前 iOS App 无需改动，即可在局域网内与导入的 R31+develop 网关（`8481a32`）配对、控制通话、传输双向 PCM 并收发短信。手动 IP 配对可以直接用于 PoC。开始前必须先校准 U30 Air 的时钟。T02 发现的六处差异（G1 至 G6）都已在网关修复，不需要改 iOS。2027-01-02 用上游 v0.9.13 的 iOS 源码复测，结论相同；网关只多拒绝一个新接口 `push/private`（扫码同步自建 Relay）。
 
 ## 对照对象与证据等级
 
@@ -35,7 +35,7 @@
 | DTMF、静音 | 兼容（DTMF 模拟，静音源码） | `AT+VTS`：`AG:mu300_calls.go:288`。静音时 iOS 自行发送零样本，`AT+CMUT` 的失败被忽略：`AppModel.swift:5998-6001` | 真机需确认取消静音后 `AT+CMUT=0` 生效，否则会单向无声 |
 | PCM 握手 | 兼容（模拟） | `AIRSIMVWL1 ts nonce sig\n`，应答 `AIRSIMREADY`：`gateway.go:383-447` 与 `iOS:AudioSessionController.swift:154,1071`。网关不声明 `call_scoped_pcm_version`，iOS 因此使用 V1：`AppModel.swift:4820` | 一次只允许一个 PCM 会话 |
 | PCM 格式 | 兼容（模拟） | 8 kHz、单声道、s16le、每帧 320 字节（20 ms）：`GW:internal/audio/session.go:18` 与 `AudioSessionController.swift:1059,1457` | 已核对双向样本值，未核对听感 |
-| PCM 关闭与重连 | 兼容但有限制（源码） | 任一方向结束即整体关闭，没有半关闭：`gateway.go:451-455`。iOS 也不发半关闭。10 秒无上行则断开：`GW:internal/audio/session.go:198` | iOS 每次握手最多等 8 秒（`AudioSessionController.swift:1217`），网关最多给 DSP 18 秒（`gateway.go:432`）。DSP 启动若稳定超过 8 秒将一直连不上，T05 须实测 |
+| PCM 关闭与重连 | 兼容但有限制（源码） | 通话结束后约两秒内网关关闭音频，旧连接不会接到下一通电话（模拟）。任一方向结束即整体关闭，没有半关闭：`gateway.go:451-455`。iOS 也不发半关闭。10 秒无上行则断开：`GW:internal/audio/session.go:198` | iOS 每次握手最多等 8 秒（`AudioSessionController.swift:1217`），网关最多给 DSP 18 秒（`gateway.go:432`）。DSP 启动若稳定超过 8 秒将一直连不上，T05 须实测 |
 | 接通前音频 | 未验证 | 授权和 `AIRSIMEM1` 两端一致（源码），模拟只到 `202` 等待状态。`GW:internal/gateway/early_media.go:135,153` 与 `AudioSessionController.swift:123` | 不是 PoC 前提。失败时 iOS 继续播放本地等待音 |
 | 短信收取与确认 | 兼容（模拟） | `/api/sms`、`/api/sms/ack`：`AG:mu300_sms.go:306` 与 `AppModel.swift:4344-4365` | 依赖固件提供 `/etc/mu300/sms-pool` 或 `/etc/e5-sms`，须在设备上确认 |
 | 短信发送与选卡 | **兼容但有限制**（模拟） | 卡账户固定为 `"0"`：`AG:mu300_sms.go:430`。1 至 70 个字符，不支持表情，不拆分长短信：`AG:mu300_sms.go:364-369` | 可用，重复内容见 G6。长短信会被明确拒绝 |
