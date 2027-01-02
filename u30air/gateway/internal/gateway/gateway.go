@@ -175,7 +175,7 @@ func allowed(method, path string) bool {
 	}
 	if method == "POST" {
 		switch path {
-		case "/api/calls/resolve", "/api/calls/history/ack", "/api/sms/send", "/api/sms/ack", "/api/sms/refresh", "/api/calls/dial", "/api/calls/answer", "/api/calls/reject", "/api/calls/hangup", "/api/calls/dtmf", "/api/calls/audio/mute", "/api/calls/audio/host/warmup", "/api/calls/audio/host/register":
+		case "/api/push/register", "/api/calls/resolve", "/api/calls/history/ack", "/api/sms/send", "/api/sms/ack", "/api/sms/refresh", "/api/calls/dial", "/api/calls/answer", "/api/calls/reject", "/api/calls/hangup", "/api/calls/dtmf", "/api/calls/audio/mute", "/api/calls/audio/host/warmup", "/api/calls/audio/host/register":
 			return true
 		}
 	}
@@ -242,6 +242,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(health)
 		return
+	}
+	if r.URL.Path == "/api/push/register" {
+		if body, err = pushRefreshBody(body, g.id); err != nil {
+			http.Error(w, "invalid push registration", 400)
+			return
+		}
+		defer clear(body)
 	}
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, "http://127.0.0.1:8575"+r.URL.RequestURI(), bytes.NewReader(body))
 	if err != nil {

@@ -75,9 +75,9 @@ func TestProtocolIOSPathsAgainstAllowList(t *testing.T) {
 		}
 	}
 	sort.Strings(refused)
-	// Diagnostics, device-side recording and destructive SMS cleanup, plus the
-	// push refresh covered in the document. None is needed for a LAN call or SMS.
-	want := "/api/calls/audio/record /api/debug /api/debug/clear /api/feedback /api/push/mode /api/push/register /api/sms/clear-module"
+	// Diagnostics, device-side recording, destructive SMS cleanup and the cloud
+	// switch, which belongs to pairing and LuCI. No LAN call or SMS needs them.
+	want := "/api/calls/audio/record /api/debug /api/debug/clear /api/feedback /api/push/mode /api/sms/clear-module"
 	if len(paths) < 20 || strings.Join(refused, " ") != want {
 		t.Errorf("%d iOS paths, refused: %s", len(paths), strings.Join(refused, " "))
 	}

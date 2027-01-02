@@ -10,12 +10,13 @@ let secret = Data((0..<32).map { UInt8($0) })
 let secretText = secret.base64EncodedString().replacingOccurrences(of: "+", with: "-")
     .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
 
-func cloudRegistration(vowlanSecret: String) -> AgentPushRegistration {
-    AgentPushRegistration(cloudModeEnabled: false, localMode: false, deviceID: "iphone-fixture",
-        deviceSecret: String(repeating: "s", count: 32), token: String(repeating: "a", count: 64),
+func cloudRegistration(vowlanSecret: String?, enabled: Bool = false, device: String = "iphone-fixture",
+                       token: String = "a", relay: String = "https://relay.invalid") -> AgentPushRegistration {
+    AgentPushRegistration(cloudModeEnabled: enabled, localMode: false, deviceID: device,
+        deviceSecret: String(repeating: "s", count: 32), token: String(repeating: token, count: 64),
         alertToken: String(repeating: "b", count: 64), watchVoIPToken: "",
         watchBundleID: "com.example.airsim.watchkitapp", liveActivityPushToStartToken: "",
-        bundleID: "com.example.airsim", environment: "sandbox", relayURL: "https://relay.invalid",
+        bundleID: "com.example.airsim", environment: "sandbox", relayURL: relay,
         vowlanSecret: vowlanSecret, notificationForwarding: NotificationForwardingConfig())
 }
 
@@ -177,6 +178,31 @@ func live(_ ports: [UInt16]) async {
         try require(try await api.messages().isEmpty, "acknowledged SMS returned")
         let sent = try await api.sendSMS(to: "15550001111", message: "fixture reply", simAccount: slots.first?.id)
         try require(sent.sent, "\(sent)")
+        do {
+            _ = try await api.sendSMS(to: "15550001111", message: "fixture reply", simAccount: slots.first?.id)
+            throw Failure(text: "the repeated SMS was reported as sent")
+        } catch let APIError.http(_, detail) {
+            let shown = SMSSubmissionFeedback.make(detail: detail ?? "", recipient: "15550001111", startedAt: Date(), now: Date())
+            try require(shown.kind == .failed && shown.message.contains("两分钟内已发送过相同内容，本次未发送"), "iOS shows: \(shown.message)")
+        }
+    }
+    await step("push refresh: same phone only, never in local mode") {
+        let relay = "https://127.0.0.1:1" // refuses connections, so no Relay is contacted
+        func refused(_ registration: AgentPushRegistration, _ what: String) async throws {
+            do { try await api.registerVoIPPush(registration); throw Failure(text: what) }
+            catch APIError.http(409, _) {}
+        }
+        _ = try await pair(cloudRegistration(vowlanSecret: secretText, enabled: true, relay: relay), code: try await openWindow())
+        try require(try await api.pushStatus().preservesLocalPairing, "iOS would keep retrying in local mode")
+        try await refused(cloudRegistration(vowlanSecret: nil, enabled: true, token: "c", relay: relay), "accepted in local mode")
+        _ = try await sim(agent, "mode-cloud")
+        try require(try await api.pushStatus().preservesLocalPairing == false, "iOS would not refresh its token")
+        try await api.registerVoIPPush(cloudRegistration(vowlanSecret: nil, enabled: true, token: "c", relay: relay))
+        try await refused(cloudRegistration(vowlanSecret: nil, enabled: true, relay: "https://127.0.0.1:2"), "Relay redirected")
+        try await refused(cloudRegistration(vowlanSecret: nil, enabled: true, device: "iphone-other", relay: relay), "another phone replaced")
+        let status = try await api.pushStatus()
+        try require(status.callPushReady && status.relayURL == relay, "\(status)")
+        _ = try await sim(agent, "mode-local")
     }
 
     func wait(_ state: String) async throws -> CallStatus {

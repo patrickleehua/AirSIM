@@ -1,8 +1,7 @@
 #!/bin/sh
 # iOS client <-> U30 Air gateway contract, simulated on this computer only.
-#   run.sh             known gaps are reported, anything else must pass
-#   PROTOCOL_STRICT=1  known gaps fail too
-#   run.sh --update    rewrite fixtures/ios-client.json from the iOS sources
+#   run.sh           everything must pass; there are no known gaps
+#   run.sh --update  rewrite fixtures/ios-client.json from the iOS sources
 # Nothing is written to iOS/, module/ or u30air/gateway/: tests are overlaid.
 set -eu
 PROTOCOL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
