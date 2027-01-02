@@ -110,16 +110,22 @@ ssh root@192.168.78.1 "DOCTOR_NOW=$(date +%s) sh -s" < doctor.sh | tee 安装后
 ## 7. 卸载
 
 ```sh
-ssh root@192.168.78.1 'apk del luci-app-airsim && reboot'
+ssh root@192.168.78.1 'apk del luci-app-airsim'
 ```
 
-会恢复原来的音频工具、启动项和语音服务。保留配对数据、改过的设置和你提供的固件。
-
-最好先挂断电话。卸载时会先挂断 AirSIM 自己的通话；看到 `STILL CONNECTED` 表示电话还通着，可能继续计费，用这条命令挂断所有通话：
+最好先挂断电话。卸载时会先挂断 AirSIM 自己的通话。如果看到 `STILL CONNECTED`，电话还通着，可能继续计费，用这条命令挂断所有通话：
 
 ```sh
 ssh root@192.168.78.1 'mu300-at AT+CHUP'
 ```
+
+确认后重启，让已加载的音频模块消失：
+
+```sh
+ssh root@192.168.78.1 reboot
+```
+
+会恢复原来的音频工具、启动项和语音服务。保留配对数据、改过的设置和你提供的固件。
 
 ## 装完后连不上路由器
 
