@@ -62,9 +62,12 @@ type relaySim struct {
 	strays     atomic.Int32 // requests to anything but the fake APNs
 	badPushes  atomic.Int32 // pushes that APNs itself would refuse
 	blockAgent atomic.Bool  // the Agent's command channel is unreachable
+	private    bool         // the self-hosted private Relay instead of the ordinary one
+	maintain   int          // its maintenance port, where invitations come from
 
 	mu     sync.Mutex
 	pushes []simPush
+	wakes  []string // bodies sent to the wake gateway of a private Relay
 
 	agent    *agent
 	modem    *protocolModem
@@ -108,12 +111,15 @@ func simFreePort(t *testing.T) int {
 	return port
 }
 
-func newRelaySim(t *testing.T) *relaySim {
+func newRelaySim(t *testing.T, private bool) *relaySim {
 	t.Helper()
 	dir := t.TempDir()
-	s := &relaySim{t: t, logs: &lockedBuffer{}, dashboard: simToken(), secret: simToken(), uplink: make(chan []byte, 1), httpPort: simFreePort(t)}
+	s := &relaySim{t: t, logs: &lockedBuffer{}, dashboard: simToken(), secret: simToken(), uplink: make(chan []byte, 1), httpPort: simFreePort(t), maintain: simFreePort(t), private: private}
 	sum := sha256.Sum256([]byte(s.secret))
 	s.phone = map[string]any{"device_id": "phone-" + hex.EncodeToString(sum[:8]), "device_secret": s.secret}
+	if private {
+		s.phone["device_id"] = hex.EncodeToString(sum[:16])
+	}
 	var err error
 	if s.apnsKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader); err != nil {
 		t.Fatal(err)
@@ -124,15 +130,23 @@ func newRelaySim(t *testing.T) *relaySim {
 	go http.Serve(apns, http.HandlerFunc(s.serveAPNs))
 	sink, sinkPort := simListen(t)
 	go http.Serve(sink, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if body, _ := io.ReadAll(r.Body); private && r.Host == "wake.invalid" && r.URL.Path == "/v1/wake/deliver" {
+			s.mu.Lock()
+			s.wakes = append(s.wakes, string(body))
+			s.mu.Unlock()
+			return
+		}
 		s.strays.Add(1)
 		w.WriteHeader(http.StatusForbidden)
 	}))
 
-	settings, _ := json.Marshal(map[string]any{
-		"dataDir": filepath.Join(dir, "relay-data"), "httpPort": s.httpPort, "maintenancePort": simFreePort(t), "apnsPort": apnsPort, "sinkPort": sinkPort,
-		"config": map[string]string{"APNS_TEAM_ID": "SIMTEAM001", "APNS_KEY_ID": "SIMKEY0001", "ALLOWED_BUNDLE_ID": simBundle, "DASHBOARD_TOKEN": s.dashboard,
-			"APNS_P8": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p8}))},
-	})
+	s.serveTLS(t)
+	config := map[string]string{"APNS_TEAM_ID": "SIMTEAM001", "APNS_KEY_ID": "SIMKEY0001", "ALLOWED_BUNDLE_ID": simBundle, "DASHBOARD_TOKEN": s.dashboard,
+		"APNS_P8": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: p8}))}
+	if private { // no Apple key at all
+		config = map[string]string{"ALLOWED_BUNDLE_ID": simBundle, "DASHBOARD_TOKEN": s.dashboard, "PRIVATE_ORIGIN": s.origin, "WAKE_GATEWAY_URL": "https://wake.invalid"}
+	}
+	settings, _ := json.Marshal(map[string]any{"dataDir": filepath.Join(dir, "relay-data"), "httpPort": s.httpPort, "maintenancePort": s.maintain, "apnsPort": apnsPort, "sinkPort": sinkPort, "config": config})
 	file := filepath.Join(dir, "settings.json")
 	s.capnp = filepath.Join(dir, "relay.capnp")
 	if os.Mkdir(filepath.Join(dir, "relay-data"), 0700) != nil || os.WriteFile(file, settings, 0600) != nil {
@@ -141,7 +155,6 @@ func newRelaySim(t *testing.T) *relaySim {
 	if out, err := exec.Command("node", os.Getenv("RELAY_SIM_CONFIG"), os.Getenv("RELAY_SIM_REPO"), file, s.capnp).CombinedOutput(); err != nil {
 		t.Fatalf("Relay config: %v %s", err, out)
 	}
-	s.serveTLS(t)
 	s.startRelay()
 	t.Cleanup(s.stopRelay)
 	s.startAgent(t)
@@ -246,7 +259,10 @@ func (s *relaySim) startAgent(t *testing.T) {
 	s.agent, s.modem = protocolAgent(t)
 	t.Setenv("AIRSIM_MU300_MODE", "cloud")
 	t.Setenv("AIRSIM_MU300_RELAY", s.origin) // as entered in LuCI
-	pushDNSServers = nil                     // no name is ever looked up
+	if s.private {
+		t.Setenv("AIRSIM_MU300_RELAY", "")
+	}
+	pushDNSServers = nil // no name is ever looked up
 	dsp, port := simListen(t)
 	go s.serveDSP(dsp)
 	a := s.agent

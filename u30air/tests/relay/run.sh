@@ -41,13 +41,25 @@ else
 fi
 AGENT=$TMP/agent/module/module-agent
 # The simulated modem is the one the protocol tests use.
-cp "$REPO/u30air/tests/protocol/agent/protocol_agent_test.go" "$HERE/relay_env_test.go" "$HERE/relay_test.go" "$AGENT/"
+cp "$REPO/u30air/tests/protocol/agent/protocol_agent_test.go" "$HERE/relay_env_test.go" "$HERE/relay_test.go" "$HERE/relay_private_test.go" "$AGENT/"
 (cd "$AGENT" && go test -c ${RELAY_SIM_RACE:+-race} -o "$TMP/relay.test" .)
 
-set -- "$TMP/relay.test" -test.v -test.timeout 5m -test.run '^TestRelaySim$' "$@"
 cd "$AGENT"
-if [ "$(uname -s)" = Darwin ]; then
-  sandbox-exec -p '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))' "$@"
-else
-  "$@"
-fi
+simulate() {
+  name=$1; shift
+  set -- "$TMP/relay.test" -test.v -test.timeout 5m -test.run "^$name\$" "$@"
+  if [ "$(uname -s)" = Darwin ]; then
+    sandbox-exec -p '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))' "$@"
+  else
+    "$@"
+  fi
+}
+# Extra arguments choose the test themselves. Otherwise the ordinary and the
+# private Relay run side by side, each with its own Relay, Agent and ports.
+if [ $# -gt 0 ]; then simulate TestRelaySim "$@"; exit; fi
+(simulate TestPrivateRelaySim > "$TMP/private.log" 2>&1) & private=$!
+status=0
+simulate TestRelaySim || status=1
+wait "$private" || status=1
+cat "$TMP/private.log"
+exit $status

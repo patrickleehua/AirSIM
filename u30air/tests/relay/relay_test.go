@@ -17,7 +17,7 @@ import (
 // One run of the cloud path in order, because pairing, calls and restarts build
 // on each other. Simulated results only: see docs/u30-air/REMOTE_SETUP.md.
 func TestRelaySim(t *testing.T) {
-	s := newRelaySim(t)
+	s := newRelaySim(t, false)
 	voip, alert := simToken(), simToken()
 	registration := func(voip string) map[string]any {
 		return map[string]any{"cloud_enabled": true, "local_mode": false, "voip_token": voip, "alert_token": alert, "bundle_id": simBundle,
