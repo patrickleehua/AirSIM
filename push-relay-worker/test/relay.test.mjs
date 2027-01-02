@@ -136,6 +136,107 @@ class MemoryCommandState extends MemoryMediaState {
   }
 }
 
+test("self-hosted standby probes require an identified, opted-in socket and preserve command alarms", async () => {
+  const agent = new MemoryMediaSocket("agent");
+  agent.attachment.agent_id = "a";
+  const other = new MemoryMediaSocket("agent");
+  other.attachment.agent_id = "b";
+  const legacy = new MemoryMediaSocket("agent");
+  const state = new MemoryCommandState([agent, other, legacy]);
+  const subscribe = JSON.stringify({event:"standby_v1",enabled:true});
+  const classic = new DeviceCommandSession(state, {});
+  await classic.webSocketMessage(agent, subscribe);
+  assert.equal(state.storage.alarmAt, null);
+  const session = new DeviceCommandSession(state, {PRIVATE: {}, PRIVATE_ORIGIN:"https://test.example"});
+  await session.webSocketMessage(legacy, subscribe);
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:"true"}));
+  assert.equal(state.storage.alarmAt, null);
+  const t = Date.now();
+  await session.webSocketMessage(agent, subscribe);
+  assert.ok(state.storage.alarmAt >= t + 60000 && state.storage.alarmAt <= Date.now() + 60000);
+  const first = state.storage.alarmAt;
+  await session.webSocketMessage(agent, subscribe);
+  assert.equal(state.storage.alarmAt, first);
+  await session.scheduleAlarm({status:"pending",expires_at_ms:t+20000});
+  assert.ok(state.storage.alarmAt < first, "standby must not delay a command");
+  await session.webSocketMessage(other, subscribe);
+  assert.ok(state.storage.alarmAt < first);
+  await session.alarm();
+  assert.equal(agent.sent.length, 0);
+  agent.attachment.probe_at_ms = t-1;
+  await session.alarm();
+  assert.deepEqual(agent.sent.map(JSON.parse), [{event:"heartbeat_probe_v1"}]);
+  assert.equal(other.sent.length + legacy.sent.length, 0);
+  assert.equal(state.storage.values.size, 0, "probe cannot fabricate a heartbeat or persist a command");
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:false}));
+  other.close();
+  await session.alarm();
+  assert.equal(state.storage.alarmAt, null, "no recurring probes after resume/disconnect");
+  assert.equal(agent.sent.length, 1);
+});
+
+test("a failed standby probe releases only the broken lease and never spins the alarm", async () => {
+  const failed = new MemoryMediaSocket("agent");
+  const healthy = new MemoryMediaSocket("agent");
+  const now = Date.now();
+  for (const [socket, id] of [[failed, "a"], [healthy, "b"]]) {
+    Object.assign(socket.attachment, {agent_id: id, probe_at_ms: now - 1, probe_until_ms: now + 100_000});
+  }
+  failed.send = () => { throw new Error("socket closed during send"); };
+  const state = new MemoryCommandState([failed, healthy]);
+  const session = new DeviceCommandSession(state, {PRIVATE: {}, PRIVATE_ORIGIN:"https://test.example"});
+  await session.alarm();
+  assert.equal(failed.attachment.probe_at_ms, undefined);
+  assert.equal(failed.attachment.probe_until_ms, undefined);
+  assert.equal(healthy.sent.length, 1);
+  assert.ok(state.storage.alarmAt >= now + 60_000);
+  healthy.attachment.probe_at_ms = now - 1;
+  healthy.attachment.probe_until_ms = now - 1;
+  await session.alarm();
+  assert.equal(state.storage.alarmAt, null);
+  assert.equal(healthy.sent.length, 1, "expired subscriptions cannot be replayed");
+});
+
+test("ending a standby lease cannot postpone an imminent command retry", async () => {
+  const agent = new MemoryMediaSocket("agent");
+  agent.attachment.agent_id = "a";
+  const state = new MemoryCommandState([agent]);
+  const session = new DeviceCommandSession(state, {PRIVATE: {}, PRIVATE_ORIGIN:"https://test.example"});
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:true}));
+  const due = Date.now() + 100;
+  await state.storage.put("command:queued", {status:"pending",expires_at_ms:due+25_000});
+  await state.storage.setAlarm(due);
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:false}));
+  assert.equal(state.storage.alarmAt, due);
+});
+
+test("an earlier standby probe does not redeliver a fresh answer command", async () => {
+  const agent = new MemoryMediaSocket("agent");
+  agent.attachment.agent_id = "android-test";
+  const state = new MemoryCommandState([agent]);
+  const session = new DeviceCommandSession(state, {PRIVATE: {}, PRIVATE_ORIGIN:"https://test.example"});
+  await session.webSocketMessage(agent, JSON.stringify({event:"standby_v1",enabled:true}));
+  const command = {
+    command_id: "ffe5411d-6253-4d0b-aeb8-32f008046d65",
+    type: "call_control", action: "answer", target_agent_id: agent.attachment.agent_id,
+    expires_at: new Date(Date.now() + 30_000).toISOString(),
+    call: { call_uuid: "d9b59660-05bb-4ea8-9aeb-4505b35c93f9" },
+  };
+  assert.equal((await session.fetch(post("/enqueue", command))).status, 202);
+  const due = state.storage.alarmAt;
+  agent.attachment.probe_at_ms = Date.now() - 1;
+  await session.alarm();
+  assert.deepEqual(agent.sent.map(x => JSON.parse(x).action || JSON.parse(x).event),
+    ["answer", "heartbeat_probe_v1"]);
+  assert.equal(state.storage.alarmAt, due);
+  const record = await state.storage.get("command:" + command.command_id);
+  assert.equal(record.retry_count, 0);
+  record.retry_due_at_ms = Date.now() - 1;
+  await session.alarm();
+  assert.equal(record.retry_count, 1);
+  assert.equal(JSON.parse(agent.sent.at(-1)).action, "answer");
+});
+
 class MemoryCommandNamespace {
   constructor() { this.sessions = new Map(); }
   idFromName(name) { return name; }
@@ -1406,6 +1507,8 @@ function mediaFixture(t, roles = ["agent", "iphone"]) {
   for (const role of roles) {
     sockets[role] = new MemoryMediaSocket(role);
     sockets[role].attachment.callUUID = replayCall.call_uuid;
+    sockets[role].attachment.callID = replayCall.call_id;
+    sockets[role].attachment.generation = replayCall.generation;
   }
   const state = new MemoryMediaState(Object.values(sockets));
   const session = new CallMediaSession(state, {});
@@ -1435,6 +1538,8 @@ test("media stats identify missing uplink after ACTIVE, then count recovery with
   session.webSocketMessage(agent, packet);
   const [report] = stats();
   assert.equal(report.elapsed_ms, 5000);
+  assert.equal(report.carrier_phase, "active");
+  assert.equal(report.uplink_observation, "no_ingress");
   assert.equal(report.owner, "iphone");
   assert.equal(report.call_tag, "d9b59660");
   assert.equal(report.claimed, 1);
@@ -1460,6 +1565,89 @@ test("media stats identify missing uplink after ACTIVE, then count recovery with
   for (const value of [sensitive, replayCall.call_uuid, "audio-private", JSON.parse(replayAnswer).command_id]) {
     assert.ok(!text.includes(value), "private information in a media trace");
   }
+});
+
+test("media stats split early audio, active, hold and resumed audio without replaying control", t => {
+  const { agent, iphone, session, stats } = mediaFixture(t);
+  let now = 1_000;
+  t.mock.method(Date, "now", () => now);
+  const pcm = new ArrayBuffer(320);
+  const status = (status, extra = {}) => {
+    const json = JSON.stringify({ ...replayCall, status, ...extra });
+    session.webSocketMessage(agent, json);
+    assert.equal(iphone.sent.at(-1), json);
+  };
+  session.webSocketMessage(iphone, replayAnswer);
+  status("early_media_ready_v1");
+  session.webSocketMessage(agent, pcm);
+  now += 4900;
+  status("active");
+  status("active"); // Replayed ACTIVE must not restart the observation interval.
+  status("early_media_ready_v1"); // A late packet must not demote an active call.
+  now += 100;
+  session.webSocketMessage(agent, pcm);
+  assert.equal(stats().length, 1);
+  assert.equal(stats()[0].carrier_phase, "early");
+  assert.equal(stats()[0].downlink.rx_frames, 1);
+  assert.equal(stats()[0].uplink_observation, "unclassified");
+  session.webSocketMessage(iphone, pcm);
+  status("active", { carrier_state: "held" });
+  session.webSocketMessage(agent, pcm);
+  now += 5000;
+  status("active", { carrier_state: "active" });
+  session.webSocketMessage(agent, pcm);
+  session.webSocketClose(iphone, 1000, "");
+  assert.deepEqual(stats().map(s => s.carrier_phase), ["early", "active", "held", "active"]);
+  assert.deepEqual(stats().map(s => s.uplink.rx_frames), [0, 1, 0, 0]);
+  assert.ok(stats().every(s => s.uplink_observation === "unclassified"));
+  assert.equal(stats()[1].elapsed_ms, 100);
+  assert.equal(agent.sent.filter(s => s === pcm).length, 1);
+});
+
+test("media stats never infer carrier state from answer, client messages or an unrelated Agent call", t => {
+  const { agent, iphone, session, stats } = mediaFixture(t);
+  session.webSocketMessage(iphone, replayAnswer);
+  session.webSocketMessage(iphone, JSON.stringify({ ...replayCall, status: "active" }));
+  for (const values of [{ status: "answer_ok" }, { status: "active", generation: 4 },
+    { status: "active", carrier_state: "dialing" }, { status: "active", action: "answer" },
+    { status: "active", call_uuid: "wrong" }, { status: "active", call_id: "wrong" }]) {
+    session.webSocketMessage(agent, JSON.stringify({ ...replayCall, ...values }));
+  }
+  session.webSocketMessage(agent, "{");
+  session.webSocketMessage(agent, JSON.stringify({ status: "active" }));
+  session.webSocketMessage(agent, new ArrayBuffer(320));
+  session.webSocketClose(agent, 1000, "");
+  assert.equal(stats().length, 1);
+  assert.equal(stats()[0].carrier_phase, "unknown");
+  assert.equal(stats()[0].uplink_observation, "unclassified");
+});
+
+test("media observations distinguish sparse input, failed forwarding, normal frames and a replaced agent", t => {
+  const { agent, iphone, session, state, stats } = mediaFixture(t);
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const active = JSON.stringify({ ...replayCall, status: "active" });
+  session.webSocketMessage(iphone, replayAnswer);
+  session.webSocketMessage(agent, active);
+  const frame = new ArrayBuffer(320);
+  const interval = (count) => {
+    for (let i = 0; i < 250; i++) {
+      if (i < count) session.webSocketMessage(iphone, frame);
+      now += 20;
+      session.webSocketMessage(agent, frame);
+    }
+  };
+  interval(12);
+  interval(250);
+  agent.send = () => { throw new Error("failed"); };
+  interval(250);
+  assert.deepEqual(stats().map(s => s.uplink_observation), ["sparse", "enqueued", "send_failed"]);
+  session.webSocketClose(agent, 1000, "");
+  const replacement = new MemoryMediaSocket("agent");
+  state.sockets.push(replacement);
+  session.webSocketMessage(replacement, frame);
+  session.webSocketClose(replacement, 1000, "");
+  assert.equal(stats().at(-1).carrier_phase, "unknown");
 });
 
 test("media stats separate missing owner, different owner and missing peer, while retaining the same routing", t => {
@@ -2070,7 +2258,7 @@ async function withCapturedPushes(run) {
 test("healthz advertises end-to-end encrypted SMS support", async () => {
   const health = await worker.fetch(new Request("https://relay.example/healthz"), testEnvironment());
   const body = await health.json();
-  assert.deepEqual(body.capabilities, { agent_command_routing: 1, e2e_sms: 1 });
+  assert.deepEqual(body.capabilities, { agent_command_routing: 1, e2e_sms: 1, media_phase_stats: 1 });
   assert.equal(body.version, "0.2.1");
 });
 

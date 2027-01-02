@@ -1,8 +1,21 @@
 # Codex：AirSIM Relay 部署助手
 
+## 先区分扫码版和完整部署
+
+收到 iPhone「AI 一键部署自建 Relay」或[默认提示词](self-hosted/DEPLOY-PROMPT.txt)的部署请求后，请在用户已授权的目标服务器上执行并验证。缺少权限、目标不清或已有服务冲突时集中询问，不要索取密码、私钥或邀请码。使用[扫码版指南](self-hosted/PRIVATE-RELAY.md)，先核对 [`start.sh`](self-hosted/start.sh)、Compose 文件及手机端对应提交。这个路径无需 Wrangler、`APNS_P8` 或 `DASHBOARD_TOKEN`。
+
+1. 在已获授权的服务器核对目标、磁盘、端口、域名或公网 IPv4、主 App 标识和已有实例。按独立目录、项目名、数据卷和端口分隔测试与生产。保留已有服务与配置。匹配且健康的实例直接复用。自签构建使用 App 提示词带入的主标识。
+2. 在 `push-relay-worker/self-hosted` 选择内置 HTTPS 或 `--external`。用非交互命令启动（标准输出重定向到 `/dev/null`），以免在对话或日志里留下邀请码。自定义 `AIRSIM_PRIVATE_PROJECT` 时每次操作都要指定同一项目。仅在用户明确提供时配置唤醒网关，核对 `WAKE_GATEWAY_URL` 与 iPhone 选择的官方或自定义网关一致。仅部署用户的扫码版 Relay。官方普通 Relay 与唤醒可以共用 443。访问网关 `/v1/wake/healthz`，仅在 404 或 405 时兼容旧版 `/healthz`，核对 `airsim-wake`。不要根据中继地址推断网关，或向用户索取 Apple 私钥。默认关闭[官方唤醒](wake-gateway/README.md)。
+3. 验证 `./start.sh status`、证书、`/healthz` 的 `capabilities.private_relay`、`origin`、`private_bundle_id`、`wake_gateway` 以及 WSS。用户在自己的可信终端运行 `./start.sh pair`，5 分钟内用 iPhone 扫码，同网同步到 Android Standalone。若无法私密展示，只返回一条能在用户终端执行的命令，带上正确的目录、项目名和 `./start.sh pair`。请勿回传二维码或邀请链接。
+4. 区分已验证、失败和待真机验证。按[验收表](self-hosted/PRIVATE-RELAY.md#真机验收)核对双方听音、短信、熄屏和锁屏结果。更换扫码版时，先补收旧短信，在 iPhone「服务器配置 → 更换自建 Relay」扫码。部分安卓未确认时可继续更换或退回。回到普通 Relay 时先在 iPhone 恢复原配置，再按需 `./start.sh stop`，保留配置及卷。
+
+自管 APNs 的 VPS 使用 [ECS 完整版](self-hosted/README.md)。以下 Wrangler 流程仅用于 [Cloudflare 完整版](README.md)。
+
+## Cloudflare 部署准备
+
 本文件用于指导 Codex 协助部署 `push-relay-worker`。部署事实以当前源码、`README.md`、`wrangler.example.toml` 和 `package-lock.json` 为准；文档与源码冲突时，先指出差异，不得猜测生产配置。
 
-当前兼容基线（2026-10-12）为 Apps `v0.9.6`、AVF Agent `v0.4.6`（Debian `0.4.6-1`）与 Relay 协议 `0.2.1`。维护者地址是 `https://airsim-push.remotepilot.site`；`https://push.remotepilot.site` 仅属于 DJOneHub。
+历史兼容基线（2026-10-12）为 Apps `v0.9.6`、AVF Agent `v0.4.6`（Debian `0.4.6-1`）与 Relay 协议 `0.2.1`。维护者地址是 `https://airsim-push.remotepilot.site`；`https://push.remotepilot.site` 仅属于 DJOneHub。
 
 ## 目标与边界
 

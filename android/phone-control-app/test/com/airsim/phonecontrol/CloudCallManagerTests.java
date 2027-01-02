@@ -376,6 +376,19 @@ public final class CloudCallManagerTests {
                     && field(f.descriptor, "callUUID").equals(fact.optString("call_uuid"))
                     && fact.optLong("generation") == 1, "carrier fact carries exact session identity");
             check(field(session, "pcm") == null, "ACTIVE does not claim PCM is ready");
+            check(fact.optInt("uplink_bundle_frames") == 4 && "active".equals(fact.optString("carrier_state")),
+                    "paced uplink capability must be bound to the carrier fact");
+            var publish = session.getClass().getDeclaredMethod("publishCarrierActive", StandaloneWebSocket.class, boolean.class);
+            publish.setAccessible(true);
+            call.setStateForTest(android.telecom.Call.STATE_HOLDING);
+            publish.invoke(session, replay, false);
+            publish.invoke(session, replay, false);
+            check(activeCount(replay) == 2 && replay.text.stream().map(JSONObject::new)
+                    .anyMatch(v -> "held".equals(v.optString("carrier_state"))), "hold change published once");
+            call.setStateForTest(android.telecom.Call.STATE_ACTIVE);
+            publish.invoke(session, replay, false);
+            check(activeCount(replay) == 3 && "active".equals(new JSONObject(replay.text.get(replay.text.size()-1))
+                    .optString("carrier_state")), "resume must be published on the same socket");
             call.setStateForTest(android.telecom.Call.STATE_DISCONNECTED);
             var late = controlSocket(mediaAnswer(answerCommand()));
             set(session, "webSocket", late);
@@ -625,6 +638,10 @@ public final class CloudCallManagerTests {
             var poll = session.getClass().getDeclaredMethod("checkUplink", StandaloneWebSocket.class,
                     java.net.Socket.class, java.util.concurrent.atomic.AtomicLong.class);
             poll.setAccessible(true);
+            var publish = session.getClass().getDeclaredMethod("publishCarrierActive", StandaloneWebSocket.class, boolean.class);
+            publish.setAccessible(true);
+            publish.invoke(session, owner, false);
+            owner.text.clear();
             poll.invoke(session, owner, pcm, up);
             for (int i = 0; i < 2; i++) {
                 time.addAndGet(5_000_000_000L);
@@ -642,6 +659,12 @@ public final class CloudCallManagerTests {
             time.addAndGet(4_999_999_999L);
             poll.invoke(session, owner, pcm, up);
             check(owner.text.isEmpty(), "held time is excluded and resume starts a full grace period");
+            // Replaying the same answer is not media progress. A peer that retries
+            // just before every watchdog deadline must not starve recovery.
+            publish.invoke(session, owner, true);
+            check(owner.text.size() == 1 && owner.text.get(0).contains("uplink_bundle_frames"),
+                    "same connection still receives the capability on replay");
+            owner.text.clear();
             time.incrementAndGet();
             var replacement = controlSocket(new JSONObject());
             set(session, "webSocket", replacement);
@@ -730,23 +753,29 @@ public final class CloudCallManagerTests {
         var ctor = StandaloneAgentGateway.class.getDeclaredConstructor(android.content.Context.class);
         ctor.setAccessible(true);
         var gateway = ctor.newInstance(new android.content.Context());
-        var apply = StandaloneAgentGateway.class.getDeclaredMethod("applyCallEvent", JSONObject.class);
+        var apply = StandaloneAgentGateway.class.getDeclaredMethod("applyCallEvent", JSONObject.class, boolean.class);
         apply.setAccessible(true);
         var history = StandaloneAgentGateway.class.getDeclaredField("callHistory"); history.setAccessible(true);
-        for (int index = 0; index < 3; index++) {
-            String direction = index == 2 ? "outgoing" : "incoming";
+        for (int index = 0; index < 5; index++) {
+            String direction = index >= 2 ? "outgoing" : "incoming";
             var event = new JSONObject().put("call_id", "history-" + index).put("direction", direction)
-                    .put("state", index == 2 ? "dialing" : "incoming").put("slot_index", index % 2);
-            apply.invoke(gateway, event);
-            if (index == 1) apply.invoke(gateway, new JSONObject(event.toString()).put("state", "active"));
-            apply.invoke(gateway, new JSONObject(event.toString()).put("state", "ended"));
+                    .put("state", index >= 2 ? "dialing" : "incoming").put("slot_index", index % 2);
+            apply.invoke(gateway, event, false);
+            if (index == 1 || index >= 3) apply.invoke(gateway, new JSONObject(event.toString()).put("state", "active"), false);
+            JSONObject terminal = new JSONObject(event.toString()).put("state", "ended");
+            apply.invoke(gateway, terminal, index != 4);
+            check(!terminal.has("carrier_resource_unavailable"), "local hint leaked into relay event");
         }
         var replacement = new JSONObject().put("call_id", "replacement").put("direction", "incoming").put("state", "incoming");
-        apply.invoke(gateway, replacement);
-        apply.invoke(gateway, new JSONObject().put("call_id", "history-0").put("state", "ended"));
+        apply.invoke(gateway, replacement, false);
+        apply.invoke(gateway, new JSONObject().put("call_id", "history-0").put("state", "ended"), true);
         check(field(gateway, "activeCall") != null, "late terminal cleared replacement call");
         var records = (org.json.JSONArray) history.get(gateway);
-        check(records.length() == 3, "late terminal wrote false history");
+        check(records.length() == 5, "late terminal wrote false history");
+        for (int i = 0; i < records.length(); ++i) {
+            check(records.getJSONObject(i).optBoolean("carrier_resource_unavailable") == (i == 3),
+                    "only the connected, interrupted outbound call should carry evidence");
+        }
         check(records.getJSONObject(0).optBoolean("missed"), "unanswered incoming missing from history");
         check(!records.getJSONObject(1).optBoolean("missed") && records.getJSONObject(1).has("connected_at"), "answered call marked missed");
         check(!records.getJSONObject(2).optBoolean("missed"), "outgoing call marked missed");
@@ -760,6 +789,7 @@ public final class CloudCallManagerTests {
             RelayEgressGate.shared.enableAfterRestore();
             StandaloneWebSocket.attempts = 0;
             StandaloneWebSocket.next = () -> {
+                check(RelayPower.held == 1, "call must acquire CPU guard before dialing media");
                 android.os.SystemClock.now = StandaloneWebSocket.attempts == 1 ? 0 : 60_000;
                 throw new RelayHTTPException(401, "fixture expired");
             };
@@ -808,14 +838,19 @@ public final class CloudCallManagerTests {
             Object session = f.active();
             StandaloneWebSocket.attempts = 0;
             StandaloneWebSocket.next = () -> {
+                check(RelayPower.held == 1, "call must acquire CPU guard before dialing media");
                 android.os.SystemClock.now = StandaloneWebSocket.attempts == 1 ? 0 : 60_000;
                 throw new RelayHTTPException(401, "call authentication failed");
             };
             ((Runnable) session).run();
             check(StandaloneWebSocket.attempts == 2, "401 must retry, then stop at budget");
+            check(RelayPower.held == 0, "guard released on budget exhaustion");
+            int released = RelayPower.released;
             check(f.active() == session && !(boolean)field(session, "running"), "exhaustion must retain live slot but stop media");
             f.manager.abandonCallEvent(event(id, "incoming", "ended").toString());
             check(f.active() == null, "ended must release stopped session");
+            check(RelayPower.held == 0 && RelayPower.released == released,
+                    "later hangup must not double release the CPU guard");
         } finally { CallRepository.remove(call); StandaloneWebSocket.next = null; }
     }
 
@@ -825,6 +860,7 @@ public final class CloudCallManagerTests {
             StandaloneWebSocket.attempts = 0;
             var socket = new StandaloneWebSocket(() -> {
                 set(session, "running", false);
+                check(RelayPower.held == 1, "CPU guard must survive the reconnect");
                 throw new java.io.IOException("test read complete");
             });
             StandaloneWebSocket.next = () -> {
@@ -835,6 +871,7 @@ public final class CloudCallManagerTests {
                 return socket;
             };
             ((Runnable)session).run();
+            check(RelayPower.held == 0, "guard released on reader exit");
             check(StandaloneWebSocket.attempts == 2 && socket.closed, "temporary 401 must recover and clean socket");
             var retry = (CloudCallRetryPolicy.MediaRetry)field(session, "mediaRetry");
             check(retry.outcome(new RelayHTTPException(401, ""), 4, 120_000) == CloudCallRetryPolicy.MediaOutcome.RECONNECT,

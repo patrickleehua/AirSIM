@@ -28,6 +28,14 @@ final class NotificationService: UNNotificationServiceExtension {
         }
         handler = contentHandler
         bestContent = content
+        if content.userInfo["airsim_private"] != nil {
+            guard let inner = PrivateRelayVault.unpack(content.userInfo) else {
+                // An oversized event stays in the authenticated inbox. Never render untrusted text.
+                finish(content)
+                return
+            }
+            content.userInfo = inner
+        }
         if content.userInfo["event"] as? String == "call_owner",
            content.userInfo["notification_status"] as? String == "missed",
            let agent = content.userInfo["agent_id"] as? String, !agent.isEmpty,
@@ -50,7 +58,7 @@ final class NotificationService: UNNotificationServiceExtension {
             }
             return
         }
-        let outcome = E2ESMSPush.open(request.content.userInfo, store: KeychainE2EKeyStore.shared)
+        let outcome = E2ESMSPush.open(content.userInfo, store: KeychainE2EKeyStore.shared)
         if let notification = E2ESMSPush.notification(for: outcome) {
             content.title = notification.title
             if let subtitle = notification.subtitle { content.subtitle = subtitle }
@@ -104,8 +112,8 @@ final class NotificationService: UNNotificationServiceExtension {
     private static func carrierCopy(of current: SMSCarrierDelivery,
                                     in delivered: [UNNotification]) -> UNNotificationRequest? {
         var candidates: [(SMSCarrierDelivery, UNNotificationRequest)] = []
-        let cutoff = Date().addingTimeInterval(-90)
-        for previous in delivered where previous.date >= cutoff {
+        let cutoff = Date().addingTimeInterval(-90).timeIntervalSinceReferenceDate
+        for previous in delivered where previous.date.timeIntervalSinceReferenceDate >= cutoff {
             let request = previous.request
             let info = request.content.userInfo
             guard request.trigger is UNPushNotificationTrigger,

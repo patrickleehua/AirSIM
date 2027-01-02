@@ -4,15 +4,17 @@ import java.io.IOException;
 
 /** One remote-call mute cycle; the backend runs with Shizuku shell/root identity. */
 final class LocalOutputMuteController {
-    enum Strategy { MUTE, MINIMUM_VOLUME, MINIMUM_NONZERO_VOLUME, PRESERVE_VOLUME, ISOLATE_LOCAL, OUTPUT_ONLY }
+    enum Strategy { MUTE, MINIMUM_VOLUME, MINIMUM_NONZERO_VOLUME, MINIMUM_WITH_MIC_MUTE, PRESERVE_VOLUME, ISOLATE_LOCAL, OUTPUT_ONLY, VENDOR_RX }
     static String normalizeSelection(String value) {
-        return "preserve".equals(value) || "minimum".equals(value) ? value : "auto";
+        return "vendor_rx".equals(value) || "preserve".equals(value) || "minimum".equals(value) || "minimum_mic_mute".equals(value) ? value : "auto";
     }
 
     static Strategy configuredStrategy(String selection, String manufacturer, String model) {
         String choice = normalizeSelection(selection);
+        if ("vendor_rx".equals(choice)) return Strategy.VENDOR_RX;
         if ("preserve".equals(choice)) return Strategy.PRESERVE_VOLUME;
         if ("minimum".equals(choice)) return Strategy.MINIMUM_NONZERO_VOLUME;
+        if ("minimum_mic_mute".equals(choice)) return Strategy.MINIMUM_WITH_MIC_MUTE;
         String maker = manufacturer == null ? "" : manufacturer.trim();
         if ("google".equalsIgnoreCase(maker) && "pixel 6".equalsIgnoreCase(model))
             return Strategy.PRESERVE_VOLUME;
@@ -24,10 +26,12 @@ final class LocalOutputMuteController {
     }
 
     static Strategy wireStrategy(String policy) throws IOException {
+        if ("vendor_rx".equals(policy)) return Strategy.VENDOR_RX;
         if ("output_only".equals(policy)) return Strategy.OUTPUT_ONLY;
         if ("isolate_local".equals(policy)) return Strategy.ISOLATE_LOCAL;
         if ("preserve_volume".equals(policy)) return Strategy.PRESERVE_VOLUME;
         if ("minimum_nonzero_volume".equals(policy)) return Strategy.MINIMUM_NONZERO_VOLUME;
+        if ("minimum_with_mic_mute".equals(policy)) return Strategy.MINIMUM_WITH_MIC_MUTE;
         throw new IOException("unsupported audio volume policy");
     }
     static Strategy strategyForManufacturer(String manufacturer) {
@@ -74,24 +78,41 @@ final class LocalOutputMuteController {
     }
     boolean isVerifiedMuted() { return verifiedMuted; }
     boolean isVerifiedMinimum() { return verifiedMinimum; }
-    boolean usesMinimumVolume() { return strategy == Strategy.MINIMUM_VOLUME || strategy == Strategy.MINIMUM_NONZERO_VOLUME; }
+    boolean usesMinimumVolume() {
+        return strategy == Strategy.MINIMUM_VOLUME
+                || strategy == Strategy.MINIMUM_NONZERO_VOLUME
+                || strategy == Strategy.MINIMUM_WITH_MIC_MUTE;
+    }
     /** Exposes the exact OS boundary this controller owns (tests and diagnostics). */
     Backend backend() { return backend; }
-    private boolean requiresUnmutedCapture() { return strategy == Strategy.MINIMUM_NONZERO_VOLUME; }
+    private boolean requiresUnmutedCapture() {
+        return strategy == Strategy.MINIMUM_NONZERO_VOLUME || strategy == Strategy.MINIMUM_WITH_MIC_MUTE;
+    }
     static String policyName(Strategy strategy) {
         return switch (strategy) {
+            case VENDOR_RX -> "vendor_rx";
             case OUTPUT_ONLY -> "output_only";
             case ISOLATE_LOCAL -> "isolate_local";
             case PRESERVE_VOLUME -> "preserve_volume";
             case MUTE -> "mute";
             case MINIMUM_VOLUME -> "minimum_volume";
             case MINIMUM_NONZERO_VOLUME -> "minimum_nonzero_volume";
+            case MINIMUM_WITH_MIC_MUTE -> "minimum_with_mic_mute";
         };
     }
     String policyName() { return policyName(strategy); }
     int targetMinimumVolume() { return targetMinimum; }
+    /** The isolation owner journals both originals before it changes the microphone or stream. */
+    void prepareMinimumWithMic(boolean muted, int volume) {
+        if (strategy != Strategy.MINIMUM_WITH_MIC_MUTE || started)
+            throw new IllegalStateException("unexpected minimum volume snapshot");
+        previousMuted = muted;
+        previousVolume = volume;
+        started = true;
+    }
+
     String setMuted(boolean muted) throws Exception {
-        if (strategy == Strategy.ISOLATE_LOCAL || strategy == Strategy.OUTPUT_ONLY)
+        if (strategy == Strategy.ISOLATE_LOCAL || strategy == Strategy.OUTPUT_ONLY || strategy == Strategy.VENDOR_RX)
             throw new IOException("independent audio isolation requires its dedicated controller");
         if (strategy == Strategy.PRESERVE_VOLUME) {
             started = muted;
@@ -100,15 +121,18 @@ final class LocalOutputMuteController {
             return "local_output_preserve_volume local_output_suppressed=false independent_output_control=false";
         }
         if (!muted) return restore();
+        if (strategy == Strategy.MINIMUM_WITH_MIC_MUTE && !started)
+            throw new IOException("microphone policy requires an isolation owner");
+        if (usesMinimumVolume() && targetMinimum < 0) {
+            int minimum = backend.minimumVolume();
+            if (minimum < 0 || minimum > 1000) throw new IOException("invalid call minimum volume");
+            targetMinimum = requiresUnmutedCapture() ? Math.max(1, minimum) : minimum;
+        }
         if (!started) {
             // Finish all reads before marking the snapshot usable or changing system audio.
             boolean originalMuted = backend.isMuted();
             int originalVolume = backend.volume();
-            if (usesMinimumVolume()) {
-                int minimum = backend.minimumVolume();
-                if (minimum < 0 || minimum > 1000) throw new IOException("invalid call minimum volume");
-                targetMinimum = requiresUnmutedCapture() ? Math.max(1, minimum) : minimum;
-            } else { backend.prepareOutputMute(originalMuted); }
+            if (!usesMinimumVolume()) backend.prepareOutputMute(originalMuted);
             previousMuted = originalMuted;
             previousVolume = originalVolume;
             started = true;

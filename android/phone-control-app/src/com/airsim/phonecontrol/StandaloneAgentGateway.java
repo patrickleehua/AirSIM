@@ -104,7 +104,11 @@ final class StandaloneAgentGateway {
                 .put("transport", "in_process").toString();
     }
 
-    String pushStatus() throws Exception { return store.pushStatus().toString(); }
+    String pushStatus() throws Exception {
+        JSONObject status = store.pushStatus();
+        StandaloneAgentService.describeChannels(status);
+        return status.toString();
+    }
 
     String registrationSnapshot() { JSONObject value = store.registration(); return value == null ? "" : value.toString(); }
     void restoreRegistrationSnapshot(String snapshot) throws Exception { store.restoreSnapshot(snapshot); }
@@ -155,10 +159,10 @@ final class StandaloneAgentGateway {
         return new JSONObject().put("configured", true).put("device_id_hint", hint).toString();
     }
 
-    void sendCallEvent(String json) throws Exception {
+    void sendCallEvent(String json, boolean resourceUnavailable) throws Exception {
         JSONObject event = new JSONObject(json);
         NotificationForwarder.handle(context, event);
-        applyCallEvent(event);
+        applyCallEvent(event, resourceUnavailable);
         if (store.configured() && store.cloudEnabled()) {
             StandaloneAgentService.enqueueCallEvent(context, event.toString());
         }
@@ -203,7 +207,9 @@ final class StandaloneAgentGateway {
         if (!"POST".equalsIgnoreCase(method)) return error(405, "method_not_allowed");
         JSONObject input = body == null || body.isBlank() ? new JSONObject() : new JSONObject(body);
         return switch (path) {
-            case "/api/push/register" -> ok(registerPairing(input.toString()));
+            // Only the sealed pairing or private configuration route may change a private profile.
+            case "/api/push/register" -> StandaloneAgentStore.isPrivate(input) || StandaloneAgentStore.isPrivate(store.registration())
+                    ? error(409, "encrypted_configuration_required") : ok(registerPairing(input.toString()));
             case "/api/push/mode" -> ok(store.setCloudEnabled(
                     input.optBoolean("enabled", false)).toString());
             case "/api/calls/resolve" -> {
@@ -519,11 +525,17 @@ final class StandaloneAgentGateway {
                 value -> SMSCommandExecutor.execute(context, value));
     }
 
-    private void applyCallEvent(JSONObject event) throws Exception {
+    private void applyCallEvent(JSONObject event, boolean resourceUnavailable) throws Exception {
         synchronized (callsLock) {
             String state = event.optString("state", "");
             if ("ended".equals(state)) {
                 if (activeCall != null && event.optString("call_id").equals(activeCall.optString("android_id"))) {
+                    // Keep the hint local to this authenticated call snapshot. Neither
+                    // the push event nor the cloud relay receives radio diagnostics.
+                    if (resourceUnavailable && "outgoing".equals(activeCall.optString("direction"))
+                            && activeCall.has("connected_at")) {
+                        activeCall.put("carrier_resource_unavailable", true);
+                    }
                     activeCall.put("missed", "incoming".equals(activeCall.optString("direction"))
                                     && !activeCall.has("connected_at"))
                             .put("state", "ended").put("ended_at", Instant.now().toString())

@@ -176,9 +176,15 @@ final class LiveActivityReconciliationTests: XCTestCase {
     func testShortcutVisibilityUsesSettingsPreferenceAndDoesNotEndCall() async throws {
         let defaults = UserDefaults.standard
         let key = LiveActivityVisibilityPreference.key
+        let timestampKey = LiveActivityVisibilityPreference.lastShortcutRenewalKey
+        let lastRenewal = defaults.object(forKey: timestampKey)
         let previous = defaults.object(forKey: key)
-        defer { defaults.set(previous, forKey: key) }
+        defer {
+            defaults.set(previous, forKey: key)
+            defaults.set(lastRenewal, forKey: timestampKey)
+        }
         let store = MemoryActivityStore([])
+        store.available = false // No foreground creation during the shortcut.
         let controller = LiveActivityController(store: store)
         let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
             callKitController: CallKitController(observesSystemCallbacks: false),
@@ -190,11 +196,10 @@ final class LiveActivityReconciliationTests: XCTestCase {
         model.callKitDidReceiveIncoming(call)
         let selection = AndroidAgentBindingPreference.selected()
         let lifecycle = model.callLifecycleSnapshot
-        await model.setLiveActivityFromShortcut(true)
-        await publish(controller, online: true)
+        try await controller.setVisibilityFromShortcut(true)
         XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled())
         XCTAssertFalse(store.values.isEmpty)
-        await model.setLiveActivityFromShortcut(false)
+        try await controller.setVisibilityFromShortcut(false)
         XCTAssertFalse(LiveActivityVisibilityPreference.isEnabled())
         XCTAssertTrue(store.values.isEmpty, "Shortcut must await activity termination")
         await publish(controller, online: true)
@@ -202,8 +207,7 @@ final class LiveActivityReconciliationTests: XCTestCase {
         XCTAssertEqual(model.callLifecycleSnapshot.callUUID, lifecycle.callUUID)
         XCTAssertEqual(model.callLifecycleSnapshot.state, lifecycle.state)
         XCTAssertEqual(AndroidAgentBindingPreference.selected(), selection)
-        await model.setLiveActivityFromShortcut(true)
-        await publish(controller, online: true)
+        try await controller.setVisibilityFromShortcut(true)
         XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled())
         XCTAssertEqual(store.values.count, 1)
     }
@@ -573,8 +577,199 @@ final class LiveActivityReconciliationTests: XCTestCase {
 }
 
 @MainActor
+final class IslandShortcutRenewalTests: XCTestCase {
+    private typealias State = AirSIMCallActivityAttributes.ContentState
+    private let suite = "AirSIMTests.island." + UUID().uuidString
+    private var defaults: UserDefaults { UserDefaults(suiteName: suite)! }
+
+    func testScheduledStartsReplaceBeforeExpiryWithoutOpeningApp() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        store.afterEnd = { [weak store] _ in
+            XCTAssertEqual(store?.values.filter(\.isRunning).count, 1, "Retire the old ID only after starting its successor")
+        }
+        var started: [String: Int] = [:]
+        for hour in 0...48 {
+            // Ordinary refreshes can't create a card in the background or reset its lifetime.
+            store.values.removeAll { hour - (started[$0.id] ?? hour) >= 8 }
+            let before = store.values.first?.id
+            await controller.update(call: nil, callerName: nil, moduleOnline: false,
+                cloudOnline: true, radio: nil, appIsActive: false, force: true)
+            XCTAssertEqual(store.values.first?.id, before)
+            if hour.isMultiple(of: 6) {
+                try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+                let id = try XCTUnwrap(store.values.first?.id)
+                XCTAssertNil(started.updateValue(hour, forKey: id), "Renewal needs a new ActivityKit ID")
+            }
+            XCTAssertEqual(store.values.count, 1, "Missing or duplicate card at hour \(hour)")
+            XCTAssertEqual(store.values.first?.state.phase, .cloudStandby)
+        }
+        XCTAssertEqual(store.created, 9)
+        XCTAssertEqual(store.ended.count, 8)
+    }
+
+    func testLockedColdStartKeepsStatusAndReappliesNumberPrivacy() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = LiveActivitySIMNumberPreference.defaults
+        let key = LiveActivitySIMNumberPreference.key
+        let saved = preferences.object(forKey: key)
+        defer { preferences.set(saved, forKey: key) }
+        preferences.set(false, forKey: key)
+        let old = State(callID: "", number: "", displayName: "等待 Agent 来电", phase: .standby,
+            startedAt: .distantPast, transport: .vowlan, agentDeviceName: "Phone A",
+            agentPhoneNumber: "12345678900", agentPage: 1)
+        let store = MemoryActivityStore([.init(id: "previous", state: old, isRunning: true)])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        XCTAssertEqual(store.ended, ["previous"])
+        let card = try XCTUnwrap(store.values.first)
+        XCTAssertEqual(card.state.agentDeviceName, "Phone A")
+        XCTAssertEqual(card.state.agentPage, 1)
+        XCTAssertEqual(card.state.transport, .vowlan)
+        XCTAssertNil(card.state.agentPhoneNumber)
+        XCTAssertEqual(card.state.simNumbersVisible, false)
+    }
+
+    func testExpiredOrLegacyCallCardIsNotReplayed() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prior = State(callID: "legacy", number: "123", displayName: "Caller", phase: .active, startedAt: Date())
+        let ended = State(callID: "", number: "", displayName: "旧状态", phase: .standby, startedAt: Date())
+        let store = MemoryActivityStore([.init(id: "legacy", state: prior, isRunning: true),
+                                         .init(id: "expired", state: ended, isRunning: false)])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        XCTAssertEqual(store.values.count, 1)
+        XCTAssertEqual(store.values.first?.state.phase, .offline)
+        XCTAssertEqual(store.values.first?.state.number, "")
+        XCTAssertEqual(store.values.first?.state.callID, "")
+        XCTAssertEqual(Set(store.ended), ["legacy", "expired"])
+    }
+
+    func testFailedReplacementKeepsWorkingCardAndReportsFailure() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        let id = try XCTUnwrap(store.values.first?.id)
+        let timestampKey = LiveActivityVisibilityPreference.lastShortcutRenewalKey
+        XCTAssertGreaterThan(defaults.double(forKey: timestampKey), 0)
+        defaults.set(12345.0, forKey: timestampKey)
+        for rejected in [true, false] {
+            store.rejectCreation = rejected
+            store.newActivityRunning = false
+            do {
+                try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+                XCTFail("An unconfirmed replacement must not return success")
+            } catch IslandShortcutError.startFailed {}
+            XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled(defaults: defaults))
+            XCTAssertEqual(defaults.double(forKey: timestampKey), 12345.0)
+            XCTAssertEqual(store.values.filter(\.isRunning).map(\.id), [id])
+            XCTAssertFalse(store.ended.contains(id))
+        }
+        store.newActivityRunning = true
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        XCTAssertEqual(store.values.count, 1)
+        XCTAssertNotEqual(store.values.first?.id, id)
+        XCTAssertGreaterThan(defaults.double(forKey: timestampKey), 12345.0)
+    }
+
+    func testDeniedOrFailedFirstStartPreservesDisabledSetting() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(false, defaults: defaults)
+        store.allowsActivities = false
+        do {
+            try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+            XCTFail("Permission denial must reach Shortcuts")
+        } catch IslandShortcutError.activitiesDisabled {}
+        store.allowsActivities = true
+        store.rejectCreation = true
+        do {
+            try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+            XCTFail("A failed request must reach Shortcuts")
+        } catch IslandShortcutError.startFailed {}
+        store.rejectCreation = false
+        await controller.update(call: nil, callerName: nil, moduleOnline: true, radio: nil, appIsActive: true)
+        XCTAssertFalse(LiveActivityVisibilityPreference.isEnabled(defaults: defaults))
+        XCTAssertNil(defaults.object(forKey: LiveActivityVisibilityPreference.lastShortcutRenewalKey))
+        XCTAssertTrue(store.values.isEmpty)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        XCTAssertTrue(LiveActivityVisibilityPreference.isEnabled(defaults: defaults))
+        XCTAssertEqual(store.values.count, 1)
+    }
+
+    func testRenewalWaitsForPriorWriteAndUsesNewestStatus() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        store.available = false
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        let suspended = expectation(description: "status write in flight")
+        var resume: CheckedContinuation<Void, Never>?
+        store.beforeUpdate = { await withCheckedContinuation { resume = $0; suspended.fulfill() } }
+        let write = Task {
+            await controller.update(call: nil, callerName: nil, moduleOnline: false, cloudOnline: true,
+                radio: nil, appIsActive: false)
+        }
+        await fulfillment(of: [suspended], timeout: 2)
+        let submitted = expectation(description: "renewal waiting")
+        let renewal = Task {
+            submitted.fulfill()
+            try await controller.setVisibilityFromShortcut(true, defaults: self.defaults)
+        }
+        await fulfillment(of: [submitted], timeout: 2)
+        XCTAssertEqual(store.created, 1)
+        store.beforeUpdate = nil
+        resume?.resume()
+        await write.value
+        try await renewal.value
+        XCTAssertEqual(store.created, 2)
+        XCTAssertEqual(store.values.map(\.id), ["created-2"])
+        XCTAssertEqual(store.values.first?.state.phase, .cloudStandby)
+    }
+
+    func testStopOverridesRenewalWaitingForStatusWrite() async throws {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MemoryActivityStore([])
+        let controller = LiveActivityController(store: store)
+        try await controller.setVisibilityFromShortcut(true, defaults: defaults)
+        let suspended = expectation(description: "status write in flight")
+        var resume: CheckedContinuation<Void, Never>?
+        store.beforeUpdate = { await withCheckedContinuation { resume = $0; suspended.fulfill() } }
+        let write = Task {
+            await controller.update(call: nil, callerName: nil, moduleOnline: true, radio: nil, appIsActive: false)
+        }
+        await fulfillment(of: [suspended], timeout: 2)
+        let submitted = expectation(description: "renewal waiting")
+        let renewal = Task {
+            submitted.fulfill()
+            try await controller.setVisibilityFromShortcut(true, defaults: self.defaults)
+        }
+        await fulfillment(of: [submitted], timeout: 2)
+        controller.setEnabled(false)
+        resume?.resume()
+        await write.value
+        do {
+            try await renewal.value
+            XCTFail("A queued renewal must not override a later disable")
+        } catch IslandShortcutError.interrupted {}
+        XCTAssertEqual(store.created, 1)
+        XCTAssertTrue(store.values.isEmpty)
+    }
+}
+
+@MainActor
 final class MemoryActivityStore: LiveActivityStore {
+    var allowsActivities = true
     var available = true
+    var rejectCreation = false
+    var newActivityRunning = true
     var onActivityAdded: (() -> Void)?
     var values: [LiveActivityEntry]
     var created = 0
@@ -587,9 +782,10 @@ final class MemoryActivityStore: LiveActivityStore {
     init(_ values: [LiveActivityEntry]) { self.values = values }
     func entries() -> [LiveActivityEntry] { values }
     func create(_ state: AirSIMCallActivityAttributes.ContentState) throws -> String {
+        if rejectCreation { throw CocoaError(.fileWriteUnknown) }
         created += 1
         let id = "created-\(created)"
-        values.append(.init(id: id, state: state, isRunning: true))
+        values.append(.init(id: id, state: state, isRunning: newActivityRunning))
         return id
     }
     func update(_ id: String, state: AirSIMCallActivityAttributes.ContentState) async {
@@ -1416,6 +1612,65 @@ private actor RemoteHealthGate {
 
 @MainActor
 final class CloudStandbyLifecycleRegressionTests: XCTestCase {
+    func testAutomaticPathChangeRetriesOnlyTransientFailureAndIgnoresDuplicatePath() async throws {
+        let previous = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
+        let previousTarget = CloudAgentTargetStore.last()
+        let suite = "AirSIMTests.switch.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            ConnectionModePreference.set(previous)
+            AndroidAgentBindingPreference.set(binding)
+            if let previousTarget { CloudAgentTargetStore.remember(previousTarget) }
+            else { CloudAgentTargetStore.forget() }
+        }
+        ConnectionModePreference.set(.automatic)
+        AndroidAgentBindingPreference.set("standby-fixture")
+        let online = try status(online: true)
+        let observed = expectation(description: "cellular becomes reachable")
+        var requests = 0
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            pairedDeviceDefaults: defaults, cloudStatusFetcher: {
+                requests += 1
+                if requests == 1 { throw URLError(.notConnectedToInternet) }
+                observed.fulfill()
+                return online
+            })
+        defer { model.vowlan.stopBrowsing(); model.stop() }
+        model.vowlan.networkChanged(wifiAvailable: true, route: "wifi")
+        model.vowlan.networkChanged(wifiAvailable: false, route: "")
+        model.vowlan.networkChanged(wifiAvailable: false, route: "")
+        await fulfillment(of: [observed], timeout: 4)
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(model.selectedCloudOnline, true)
+        XCTAssertEqual(model.connectionSummary, .cloudOnly)
+        XCTAssertNil(model.cloudStatusError)
+    }
+
+    func testLocalOnlyAndLockedCallsDoNotStartAutomaticRelayChecks() async throws {
+        let previous = ConnectionModePreference.selected()
+        defer { ConnectionModePreference.set(previous) }
+        ConnectionModePreference.set(.automatic)
+        let model = AppModel(audioController: AudioSessionController(toneOutput: FixtureToneOutput()),
+            cloudStatusFetcher: {
+                XCTFail("Idle network fallback cannot override a manual mode or a call lock")
+                throw URLError(.badServerResponse)
+            })
+        defer { model.stop() }
+        model.isOnline = true
+        model.vowlan.callInProgress = { true }
+        model.vowlan.onNetworkPathChange?()
+        XCTAssertTrue(model.isOnline)
+        await Task.yield()
+        model.vowlan.callInProgress = { false }
+        for mode in [AirSIMConnectionMode.vowlan, .localDual, .bluetooth, .cloud] {
+            ConnectionModePreference.set(mode)
+            model.vowlan.onNetworkPathChange?()
+            await Task.yield()
+            XCTAssertEqual(ConnectionModePreference.selected(), mode)
+        }
+    }
+
     func testKnownTargetDialDoesNotWaitForStatusAndFailedCommandKeepsTarget() async throws {
         let previous = ConnectionModePreference.selected(), binding = AndroidAgentBindingPreference.selected()
         ConnectionModePreference.set(.cloud); AndroidAgentBindingPreference.set(nil)
@@ -2687,6 +2942,47 @@ final class VoWLANReprobeDisplayTests: XCTestCase {
 }
 
 final class VoWLANNetworkRecoveryTests: XCTestCase {
+    func testOnlyCellularAutomaticDialWithCloudTargetSkipsPendingProbes() {
+        var path = VoWLANNetworkPathGate()
+        XCTAssertTrue(path.shouldAwaitDiscovery(mode: .automatic, cloudTargetKnown: true))
+        _ = path.observe(available: true, route: "wifi-A")
+        XCTAssertTrue(path.shouldAwaitDiscovery(mode: .automatic, cloudTargetKnown: true))
+        _ = path.observe(available: false, route: "")
+        XCTAssertFalse(path.shouldAwaitDiscovery(mode: .automatic, cloudTargetKnown: true))
+        XCTAssertTrue(path.shouldAwaitDiscovery(mode: .automatic, cloudTargetKnown: false))
+        XCTAssertTrue(path.shouldAwaitDiscovery(mode: .vowlan, cloudTargetKnown: true))
+        XCTAssertTrue(path.shouldAwaitDiscovery(mode: .localDual, cloudTargetKnown: true))
+        XCTAssertFalse(path.shouldAwaitDiscovery(mode: .cloud, cloudTargetKnown: true))
+        XCTAssertFalse(path.shouldAwaitDiscovery(mode: .bluetooth, cloudTargetKnown: true))
+        XCTAssertEqual(DialRouteSelector.preferred(mode: .automatic, vowlanReady: true,
+            bluetoothReady: false, cloudReady: true), .vowlan, "An authenticated VPN is still eligible")
+        _ = path.observe(available: true, route: "wifi-B")
+        XCTAssertTrue(path.shouldAwaitDiscovery(mode: .automatic, cloudTargetKnown: true))
+    }
+
+    @MainActor
+    func testWiFiLossDuringCallIsReconciledOnceWhenIdle() async {
+        let previous = ConnectionModePreference.selected()
+        defer { ConnectionModePreference.set(previous) }
+        ConnectionModePreference.set(.automatic)
+        let controller = VoWLANController()
+        defer { controller.stopBrowsing() }
+        let idle = expectation(description: "release old path after call")
+        var locked = true, notifications = [Bool]()
+        controller.callInProgress = { locked }
+        controller.onNetworkPathChange = {
+            notifications.append(locked)
+            if !locked { idle.fulfill() }
+        }
+        controller.networkChanged(wifiAvailable: true, route: "wifi")
+        controller.networkChanged(wifiAvailable: false, route: "")
+        controller.networkChanged(wifiAvailable: false, route: "")
+        XCTAssertEqual(notifications, [true])
+        locked = false
+        await fulfillment(of: [idle], timeout: 4)
+        XCTAssertEqual(notifications, [true, false])
+    }
+
     func testSameStatusNewGatewayNeedsRecoveryButDuplicateDoesNot() {
         var path = VoWLANNetworkPathGate()
         XCTAssertFalse(path.observe(available: true, route: "synthetic-wifi-A"))
@@ -4356,6 +4652,10 @@ final class AirSIMTests: XCTestCase {
         """#.utf8)
         let status = try JSONDecoder().decode(CloudAgentStatus.self, from: data)
         XCTAssertEqual(status.activeAgentID, "samsung-standalone")
+        XCTAssertTrue(status.online(for: "samsung-standalone"))
+        XCTAssertFalse(status.online(for: "xiaomi-standalone"))
+        XCTAssertFalse(status.online(for: "unknown"))
+        XCTAssertTrue(status.online(for: nil))
         XCTAssertEqual(status.agents.count, 2)
         XCTAssertEqual(status.agents.last?.deviceName, "Samsung Flip7")
         XCTAssertEqual(status.agents.last?.phoneNumber, "+8613800000002")
@@ -5143,6 +5443,21 @@ final class AirSIMTests: XCTestCase {
         XCTAssertTrue(error.localizedDescription.contains("额度"))
     }
 
+    func testDialTargetCannotSupplyMissingHeartbeatOrOverrideManualCloudMode() {
+        for heartbeat in [nil, false, true] as [Bool?] {
+            let cloud = ConnectionModePresentation.make(selectedMode: .cloud,
+                vowlanOnline: true, bluetoothReady: true, cloudModeEnabled: true,
+                cloudOnline: heartbeat, cloudTargetKnown: true)
+            XCTAssertEqual(cloud.mode, .cloud)
+            XCTAssertEqual(cloud.status, heartbeat == nil ? "心跳待确认" : (heartbeat == true ? "已连接" : "不可达"))
+        }
+        let auto = ConnectionModePresentation.make(selectedMode: .automatic,
+            vowlanOnline: false, bluetoothReady: false, cloudModeEnabled: true,
+            cloudOnline: false, cloudTargetKnown: true)
+        XCTAssertEqual(auto.mode, .cloud)
+        XCTAssertEqual(auto.status, "不可达")
+    }
+
     func testCurrentModePrefersVoWLANAndReportsCloudFailure() {
         XCTAssertEqual(
             ConnectionModePresentation.make(
@@ -5808,10 +6123,10 @@ final class AirSIMWidgetTests: XCTestCase {
             }
         }
         XCTAssertFalse(AirSIMWidgetSwitchIntent.openAppWhenRun)
-        _ = try await AirSIMWidgetSwitchIntent(action: "mode", expected: "vowlan", target: "bluetooth").perform()
+        _ = try await AirSIMWidgetSwitchIntent(action: "mode", expected: "vowlan:revision", target: "bluetooth").perform()
         _ = try await AirSIMWidgetSwitchIntent(action: "device", expected: "a", target: "b").perform()
         XCTAssertEqual(starts, 1, "Warm intents must reuse the existing host")
-        XCTAssertEqual(requests, ["mode:vowlan:bluetooth", "device:a:b"])
+        XCTAssertEqual(requests, ["mode:vowlan:revision:bluetooth", "device:a:b"])
     }
 
     @available(iOS 17.0, *)
@@ -5834,6 +6149,91 @@ final class AirSIMWidgetTests: XCTestCase {
         let old = Data(#"{"agentID":"a","maskedNumber":"139 •••• 2580","date":0,"incoming":true}"#.utf8)
         let message = try JSONDecoder().decode(AirSIMWidgetSnapshot.RecentMessage.self, from: old)
         XCTAssertEqual(message.displayText, "打开查看短信内容")
+    }
+
+    func testOldWidgetAutomaticRequestCannotUndoNewerAppCloudSelection() throws {
+        let name = "widget.mode.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        ConnectionModePreference.set(.cloud, defaults: defaults)
+        let old = ConnectionModePreference.widgetSelection(defaults: defaults)
+        let automatic = try XCTUnwrap(WidgetConnectionModeCycle.requestedMode(
+            expected: old.id, target: "automatic", pureLocal: false, defaults: defaults))
+        ConnectionModePreference.set(automatic, defaults: defaults)
+        ConnectionModePreference.set(.cloud, defaults: defaults)
+
+        let relaunched = try XCTUnwrap(UserDefaults(suiteName: name))
+        let current = ConnectionModePreference.widgetSelection(defaults: relaunched)
+        XCTAssertEqual(current.mode, old.mode)
+        XCTAssertNotEqual(current.id, old.id)
+        XCTAssertNil(WidgetConnectionModeCycle.requestedMode(
+            expected: old.id, target: "automatic", pureLocal: false, defaults: relaunched))
+        XCTAssertEqual(ConnectionModePreference.selected(defaults: relaunched), .cloud)
+        XCTAssertEqual(WidgetConnectionModeCycle.requestedMode(
+            expected: current.id, target: "automatic", pureLocal: false, defaults: relaunched), .automatic)
+    }
+
+    func testWidgetModeRefreshPreservesSelectionButExplicitReselectionInvalidatesButton() throws {
+        let name = "widget.mode.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        // An upgraded installation may only have the raw preference.
+        defaults.set("cloud", forKey: ConnectionModePreference.key)
+        let selection = ConnectionModePreference.widgetSelection(defaults: defaults)
+        XCTAssertEqual(ConnectionModePreference.widgetSelection(defaults: defaults).id, selection.id)
+        XCTAssertNil(WidgetConnectionModeCycle.requestedMode(
+            expected: "cloud", target: "automatic", pureLocal: false, defaults: defaults))
+        XCTAssertEqual(WidgetConnectionModeCycle.requestedMode(
+            expected: selection.id, target: "automatic", pureLocal: false, defaults: defaults), .automatic)
+        ConnectionModePreference.set(.cloud, defaults: defaults)
+        XCTAssertNil(WidgetConnectionModeCycle.requestedMode(
+            expected: selection.id, target: "automatic", pureLocal: false, defaults: defaults))
+    }
+
+    func testWidgetModeSelectionRespectsCurrentPolicyAndDecodesOlderSnapshots() throws {
+        let name = "widget.mode.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        ConnectionModePreference.set(.localDual, defaults: defaults)
+        let selection = ConnectionModePreference.widgetSelection(defaults: defaults)
+        var snapshot = AirSIMWidgetSnapshot.preview()
+        snapshot.controls = .init(mode: selection.mode.rawValue, modeTitle: selection.mode.title,
+            nextMode: "cloud", nextModeTitle: "云端", currentAgentID: "a", nextAgentID: nil,
+            nextAgentName: nil, blockedByCall: false, modeSelectionID: selection.id)
+        let data = try JSONEncoder().encode(snapshot)
+        let controls = try XCTUnwrap(JSONDecoder().decode(AirSIMWidgetSnapshot.self, from: data).controls)
+        let expected = try XCTUnwrap(controls.modeSelectionID)
+        XCTAssertEqual(expected, selection.id)
+        XCTAssertNil(WidgetConnectionModeCycle.requestedMode(
+            expected: expected, target: "cloud", pureLocal: true, defaults: defaults))
+        XCTAssertNil(WidgetConnectionModeCycle.requestedMode(
+            expected: expected, target: "automatic", pureLocal: false, defaults: defaults))
+        XCTAssertEqual(WidgetConnectionModeCycle.requestedMode(
+            expected: expected, target: "vowlan", pureLocal: true, defaults: defaults), .vowlan)
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(controls)) as? [String: Any])
+        object.removeValue(forKey: "modeSelectionID")
+        let legacy = try JSONDecoder().decode(AirSIMWidgetSnapshot.Controls.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertNil(legacy.modeSelectionID)
+        XCTAssertNil(WidgetConnectionModeCycle.requestedMode(
+            expected: legacy.modeSelectionID ?? "", target: "cloud", pureLocal: false, defaults: defaults))
+    }
+
+    func testWidgetModeDiagnosticsOnlyRecordOriginsAndKnownModesWhenEnabled() async {
+        let trace = AgentVerboseTraceRecorder(initiallyEnabled: false, maxEntries: 8, persistenceURL: nil)
+        await trace.recordModeSelection(previous: .cloud, applied: .automatic, viaWidget: true)
+        let disabled = await trace.snapshot()
+        XCTAssertTrue(disabled.isEmpty)
+        await trace.setEnabled(true)
+        await trace.recordModeSelection(previous: .cloud, applied: .automatic, viaWidget: true)
+        await trace.recordModeSelection(previous: .automatic, applied: .cloud, viaWidget: false)
+        await trace.recordModeSelection(previous: .cloud, applied: nil, viaWidget: true)
+        let entries = await trace.snapshot()
+        XCTAssertEqual(entries.map(\.method), ["MODE_SELECTED", "MODE_SELECTED", "WIDGET_MODE_IGNORED"])
+        XCTAssertEqual(entries.compactMap(\.fields), [
+            ["origin": "widget", "previous_mode": "cloud", "selected_mode": "automatic"],
+            ["origin": "app", "previous_mode": "automatic", "selected_mode": "cloud"],
+            ["origin": "widget", "previous_mode": "cloud", "selected_mode": "cloud"]
+        ])
     }
 
     func testWidgetModeCycleCannotSelectCloudWhilePureLocalIsEnabled() {
@@ -5934,6 +6334,64 @@ final class AirSIMWidgetTests: XCTestCase {
         }
         for value in ["https://widget/dial", "airsim://widget/dial/extra", "airsim://widget/hangup", "airsim://user@widget/dial"] {
             XCTAssertNil(AirSIMWidgetDestination.parse(URL(string: value)!))
+        }
+    }
+
+    func testDeviceStatusTimelineExpiresEachObservationIndependently() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var device = AirSIMWidgetSnapshot.statusPreview(at: now)
+        device.statusCard = .init(brand: "xiaomi", agentTitle: "Standalone",
+            wlan: .init(state: .online, observedAt: now.addingTimeInterval(-60)),
+            bluetooth: .init(state: .offline, observedAt: now),
+            cloud: .init(state: .lastOnline, observedAt: now.addingTimeInterval(-250)))
+        XCTAssertEqual(device.statusTimelineDates(from: now), [0, 50, 240, 300].map(now.addingTimeInterval))
+        let card = try XCTUnwrap(device.statusCard)
+        let later = now.addingTimeInterval(50)
+        XCTAssertEqual(card.wlan.value(at: later), .online)
+        XCTAssertEqual(card.bluetooth.value(at: later), .offline)
+        XCTAssertEqual(card.cloud.value(at: later), .unknown)
+        XCTAssertEqual(card.cloud.value(at: now), .lastOnline)
+        XCTAssertNotEqual(AirSIMWidgetSnapshot.kind, AirSIMWidgetSnapshot.statusKind)
+        XCTAssertNil(AirSIMWidgetSnapshot.empty.statusDevice())
+    }
+
+    func testRenderDeviceStatusCard() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let one = AirSIMWidgetSnapshot.statusPreview(at: now)
+        var two = one
+        two.simSignals?.append(.init(id: 1, title: "SIM 2",
+            signal: .init(level: 2, observedAtMS: now.timeIntervalSince1970 * 1000),
+            phoneNumber: "+86 139 •••• 1072", carrierName: "中国联通"))
+        two.statusCard?.callRow = 1
+        two.statusCard?.embeddedRows = [1]
+        let samples: [(String, AirSIMWidgetSnapshot.Device?, WidgetFamily, CGFloat, CGFloat, DynamicTypeSize)] = [
+            ("medium", one, .systemMedium, 338, 158, .large),
+            ("large", one, .systemLarge, 338, 354, .large),
+            ("dual", two, .systemLarge, 338, 354, .large),
+            ("compact", two, .systemMedium, 292, 141, .accessibility2),
+            ("big-text", two, .systemLarge, 292, 311, .accessibility2),
+            ("expired", two, .systemMedium, 321, 148, .large),
+            ("empty", nil, .systemMedium, 338, 158, .large)
+        ]
+        for scheme in [ColorScheme.light, .dark] {
+            for (name, device, family, width, height, size) in samples {
+                let date = name == "expired" ? now.addingTimeInterval(301) : now
+                let view = AirSIMDeviceStatusWidgetView(device: device, date: date, family: family)
+                    .frame(width: width, height: height)
+                    .background(scheme == .dark ? Color(white: 0.11) : Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                    .environment(\.locale, Locale(identifier: "zh_CN"))
+                    .environment(\.colorScheme, scheme)
+                    .environment(\.dynamicTypeSize, size)
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 3
+                let image = try XCTUnwrap(renderer.uiImage)
+                XCTAssertEqual(image.size, CGSize(width: width, height: height))
+                let attachment = XCTAttachment(image: image)
+                attachment.name = "device-status-\(name)-\(scheme)"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
         }
     }
 
@@ -7885,6 +8343,136 @@ final class CloudMediaBindingTests: XCTestCase {
 }
 
 final class CloudDuplexRecoveryTests: XCTestCase {
+    func testUplinkAcceptsEqualTimestampsAndRejectsOldFramesAfterRestart() {
+        let start = Date(timeIntervalSince1970: 10)
+        let restart = start.addingTimeInterval(1)
+        var health = CloudMediaHealthTracker(startedAt: start)
+        health.recordUplink(bytes: 320, peak: 1, at: start)
+        health.recordUplink(bytes: 320, peak: 2, at: start)
+        health.recordUplink(bytes: 320, peak: 3, at: start.addingTimeInterval(0.5))
+        health.recordUplink(bytes: 320, peak: 99, at: start)
+        XCTAssertEqual(health.snapshot.uplinkFrames, 3)
+        XCTAssertEqual(health.snapshot.uplinkPeak, 3)
+        health.beginUplinkWindow(at: restart)
+        health.recordUplink(bytes: 320, peak: 99, at: restart.addingTimeInterval(-0.001))
+        XCTAssertNil(health.snapshot.lastUplinkAt)
+        health.recordUplink(bytes: 320, peak: 4, at: restart)
+        XCTAssertEqual(health.snapshot.lastUplinkAt, restart)
+        XCTAssertEqual(health.snapshot.uplinkFrames, 4)
+        XCTAssertEqual(health.snapshot.uplinkPeak, 4)
+    }
+
+    func testExhaustedUplinkCannotBeClearedByDownlinkOldOrMutedSends() {
+        let start = Date(timeIntervalSince1970: 10)
+        var health = CloudMediaHealthTracker(startedAt: start)
+        let failure = start.addingTimeInterval(5)
+        XCTAssertNotEqual(health.presentation(.connected), .connected)
+        XCTAssertTrue(health.markUplinkFailed(at: failure))
+        XCTAssertFalse(health.markUplinkFailed(at: failure.addingTimeInterval(0.5)))
+        health.recordDownlink(bytes: 320, peak: 99, at: failure, jitterBufferFrames: 5)
+        health.recordUplink(bytes: 320, peak: 99, at: start)
+        guard case .failed = health.presentation(.connected) else { return XCTFail("RX hid TX failure") }
+        health.beginDuplexWindow(at: failure.addingTimeInterval(1))
+        health.recordUplink(bytes: 320, peak: 99, at: failure.addingTimeInterval(0.8))
+        health.recordUplink(bytes: 320, peak: 0, at: failure.addingTimeInterval(2))
+        guard case .failed = health.presentation(.connected) else { return XCTFail("stale or silent send") }
+        XCTAssertEqual(health.presentation(.idle), .idle)
+        health.recordUplink(bytes: 320, peak: 1, at: failure.addingTimeInterval(3))
+        XCTAssertEqual(health.presentation(.connected), .connected)
+    }
+
+    func testQuietOrSparseUplinkIsAdvisoryAndBasedOnRecentProgress() {
+        let start = Date(timeIntervalSince1970: 0)
+        for sparse in [false, true] {
+            var health = CloudMediaHealthTracker(startedAt: start)
+            for i in 0...750 {
+                let now = start.addingTimeInterval(Double(i) * 0.020)
+                let normal = i < 100 || i >= 500
+                health.recordDownlink(bytes: 320, peak: 55, at: now, jitterBufferFrames: 5)
+                if normal || !sparse || i.isMultiple(of: 50) {
+                    health.recordUplink(bytes: 320, peak: normal || sparse ? 900 : 0, at: now)
+                }
+                if i.isMultiple(of: 25) {
+                    XCTAssertEqual(health.evaluate(at: now), .none)
+                    health.updateUplinkQuality(at: now)
+                    if i == 450 {
+                        XCTAssertEqual(health.uplinkWarning, sparse ? .uplinkSparse : .uplinkSilent)
+                        guard case .degraded = health.presentation(.connected) else { return XCTFail("no warning") }
+                    }
+                }
+            }
+            XCTAssertNil(health.uplinkWarning)
+            XCTAssertEqual(health.presentation(.connected), .connected)
+            XCTAssertEqual(health.snapshot.rebuildCount, 0)
+        }
+    }
+
+    func testIntentionalMuteAndHoldNeverTriggerUplinkRecovery() {
+        let start = Date(timeIntervalSince1970: 0)
+        var health = CloudMediaHealthTracker(startedAt: start)
+        let now = start.addingTimeInterval(20)
+        XCTAssertEqual(health.evaluate(at: now, held: true), .none)
+        health.recordDownlink(bytes: 320, peak: 10, at: now, jitterBufferFrames: 0)
+        XCTAssertEqual(health.evaluate(at: now, muted: true), .none)
+        health.recordUplink(bytes: 320, peak: 0, at: now)
+        health.updateUplinkQuality(at: now, muted: true)
+        XCTAssertNil(health.uplinkWarning)
+        health.beginDuplexWindow(at: now)
+        XCTAssertEqual(health.evaluate(at: now.addingTimeInterval(1)), .none)
+    }
+
+    func testDelayedSendCompletionPacesOrderedAudioWithoutSkippingATimerPeriod() {
+        for (delay, limit) in [(5, 4), (21, 1), (21, 4), (61, 4), (501, 4)] {
+            var queue = CloudPCMUplinkSendQueue()
+            var due = -1, previous = -1000, transmitted = 0, lastFrame = -1
+            for ms in 0..<15_000 {
+                let now = Double(ms) / 1000
+                if ms.isMultiple(of: 20) {
+                    var pcm = Data(repeating: 0, count: 320)
+                    pcm[0] = UInt8(truncatingIfNeeded: ms / 20)
+                    pcm[1] = UInt8(ms / 20 / 256)
+                    queue.enqueue(pcm, at: now)
+                }
+                guard ms.isMultiple(of: 20) || ms == due else { continue }
+                if ms == due { queue.complete(at: now) }
+                guard let bytes = queue.next(at: now, maximumFrames: limit) else { continue }
+                XCTAssertGreaterThanOrEqual(ms - previous, 16)
+                XCTAssertLessThanOrEqual(bytes.count, limit * 320)
+                XCTAssertNil(queue.next(at: now + 0.02, maximumFrames: limit))
+                for i in stride(from: 0, to: bytes.count, by: 320) {
+                    let frame = Int(bytes[i]) + 256 * Int(bytes[i+1])
+                    XCTAssertGreaterThan(frame, lastFrame)
+                    XCTAssertLessThanOrEqual(ms - frame * 20, 250)
+                    lastFrame = frame
+                    if ms + delay < 15_000 { transmitted += 1 }
+                }
+                previous = ms
+                due = ms + delay
+            }
+            if delay == 501 {
+                XCTAssertGreaterThan(queue.droppedPackets, 0)
+                XCTAssertLessThanOrEqual(queue.pendingPackets, 12)
+            } else {
+                XCTAssertGreaterThanOrEqual(transmitted, limit == 1 ? 700 : 742)
+                if limit > 1 { XCTAssertEqual(queue.droppedPackets, 0) }
+            }
+        }
+    }
+
+    func testBundleCapabilityOnlyAcceptedFromThisActiveCall() throws {
+        let id = UUID()
+        let json = #"{"status":"active","call_id":"a","call_uuid":"\#(id)","generation":7,"uplink_bundle_frames":4,"carrier_state":"held"}"#
+        func limit(_ text: String, generation: UInt64 = 7) throws -> Int {
+            try XCTUnwrap(CloudPCMControlMessage.decode(text)).uplinkFrameLimit(callID: "a", uuid: id, generation: generation)
+        }
+        XCTAssertEqual(try limit(json), 4)
+        XCTAssertEqual(try limit(json, generation: 8), 1)
+        XCTAssertEqual(try limit(json.replacingOccurrences(of: "active", with: "early_media")), 1)
+        XCTAssertEqual(try limit(json.replacingOccurrences(of: ":4", with: ":16")), 1)
+        XCTAssertEqual(try limit(#"{"status":"active"}"#), 1)
+        XCTAssertEqual(try CloudPCMControlMessage.decode(json)?.carrierState, "held")
+    }
+
     func testOutgoingRingbackCannotSatisfyActiveAudio() {
         typealias Startup = CloudCallAudioStartupPolicy
         XCTAssertEqual(Startup.target(outgoing: true, state: .connecting, earlyReady: false), .stopped)
@@ -8495,6 +9083,15 @@ final class DistributionResourcesTests: XCTestCase {
         _ = await updates.check(manual: true)
         XCTAssertTrue(fetched)
         XCTAssertNotNil(defaults.object(forKey: "airsim.app-update.attempt"))
+    }
+
+    func testBundledSponsorCodeAndAddOnlyPermission() throws {
+        let resource = try XCTUnwrap(Bundle.main.url(forResource: "SponsorWeChat", withExtension: "jpg"))
+        let code = try XCTUnwrap(SponsorCode.bundled)
+        XCTAssertEqual(code.url, resource)
+        let purpose = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryAddUsageDescription") as? String)
+        XCTAssertFalse(purpose.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryUsageDescription"))
     }
 
     func testMainBundleContainsPrivacyReasonsAndLicense() throws {

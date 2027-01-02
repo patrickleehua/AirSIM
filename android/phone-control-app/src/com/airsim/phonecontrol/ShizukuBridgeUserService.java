@@ -95,6 +95,8 @@ public final class ShizukuBridgeUserService extends Binder {
                 case PrivilegedBridgeProtocol.TRANSACTION_START_BRIDGE ->
                         data.dataAvail() > 0 ? startWithServer(data.readStrongBinder()) : ensureBridgeStarted();
                 case PrivilegedBridgeProtocol.TRANSACTION_HANDSFREE_PERMIT -> handsfreePermit(data.readInt());
+                case PrivilegedBridgeProtocol.TRANSACTION_BEARER_RELEASE ->
+                        Boolean.toString(CarrierReleaseEvidence.recentModemRelease(data.readInt(), data.readLong()));
                 case PrivilegedBridgeProtocol.TRANSACTION_STATUS -> status();
                 case PrivilegedBridgeProtocol.TRANSACTION_SET_LOCAL_OUTPUT_MUTED -> {
                     boolean target = data.readInt() != 0;
@@ -298,8 +300,10 @@ public final class ShizukuBridgeUserService extends Binder {
         synchronized (lock) {
             if (!standalonePCM || shuttingDown || handsfree == null || bridgeProcess == null
                     || !bridgeProcess.isAlive() || bridgeOwnership == null) return "";
+            // Adaptive clients use -port only to negotiate with an updated supervisor.
+            if (port < -65535 || port == 0 || port > 65535) return "";
             return java.util.Base64.getEncoder().encodeToString(
-                    handsfree.issue(port, android.os.SystemClock.elapsedRealtime()));
+                    handsfree.issue(Math.abs(port), android.os.SystemClock.elapsedRealtime()));
         }
     }
 
@@ -530,14 +534,18 @@ public final class ShizukuBridgeUserService extends Binder {
             if (muted && shuttingDown) throw new IOException("privileged service is stopping");
             LocalOutputMuteController.Strategy desired = LocalOutputMuteController.wireStrategy(policy);
             outputStrategy = "voble".equals(transport) ? "voble" : "vowlan";
+            boolean vendor = desired == LocalOutputMuteController.Strategy.VENDOR_RX;
             boolean outputOnly = desired == LocalOutputMuteController.Strategy.OUTPUT_ONLY;
             boolean full = desired == LocalOutputMuteController.Strategy.ISOLATE_LOCAL;
-            if (!muted || !outputOnly) outputFallback = false;
-            if (localIsolation != null && (!muted || (!outputOnly && !full) || localIsolation.controlsMic() != full)) {
+            boolean withMicMute = desired == LocalOutputMuteController.Strategy.MINIMUM_WITH_MIC_MUTE;
+            boolean controlsMic = full || withMicMute;
+            if (!muted || (!outputOnly && !vendor)) outputFallback = false;
+            if (localIsolation != null && (!muted || (!vendor && !outputOnly && !controlsMic)
+                    || localIsolation.vendorMode() != vendor || localIsolation.controlsMic() != controlsMic || localIsolation.minimumWithMic() != withMicMute)) {
                 isolationLease.revoke();
-                localIsolation.setIsolated(false);
+                String restored = localIsolation.setIsolated(false);
                 localIsolation = null;
-                if (!muted && outputMute == null) return "local_audio_isolation_restored verified=true";
+                if (!muted && outputMute == null) return restored;
             }
             if (!muted) {
                 if (outputMute == null) return "local_output_unchanged";
@@ -545,11 +553,13 @@ public final class ShizukuBridgeUserService extends Binder {
                 outputMute = null;
                 return result;
             }
-            if (outputOnly || full) {
+            if (vendor || outputOnly || controlsMic) {
                 synchronized (lock) {
                     if (bridgeOwnership == null)
                         throw new IOException("isolation requires exclusive PCM ownership");
                 }
+                if (vendor && (!standalonePCM || !pcmEvidence.duplexReady()))
+                    throw new IOException("vendor Rx requires live duplex PCM");
                 AudioManager audio = shellAudioManager();
                 if (audioOperations.run(audio::getMode) != AudioManager.MODE_IN_CALL)
                     throw new IOException("physical audio isolation requires carrier call mode");
@@ -559,15 +569,15 @@ public final class ShizukuBridgeUserService extends Binder {
                         outputMute = null;
                     }
                     try {
-                        if (localIsolation == null)
-                            localIsolation = new LocalAudioIsolationController(isolationBackend(audio), isolationStore());
+                        if (localIsolation == null) localIsolation = vendor
+                                ? vendorController(audio) : isolationController(audio, withMicMute);
                         isolationLease.renew(isolationClock.getAsLong());
                         scheduleAudioRecovery();
-                        return localIsolation.setIsolated(true, full);
+                        return localIsolation.setIsolated(true, controlsMic);
                     } catch (Exception error) {
                         // Never stack a stream policy on an outstanding native restore.
                         // A failed ROM probe stays disabled until this owner releases audio.
-                        if (full || (localIsolation != null && localIsolation.pendingRestore())
+                        if (controlsMic || (localIsolation != null && localIsolation.pendingRestore())
                                 || error instanceof InterruptedException || error instanceof java.util.concurrent.TimeoutException)
                             throw error;
                         isolationLease.revoke();
@@ -583,7 +593,7 @@ public final class ShizukuBridgeUserService extends Binder {
                 outputMute.setMuted(false);
                 outputMute = null;
             }
-            if (outputMute == null) outputMute = new LocalOutputMuteController(audioBackend(), desired);
+            if (outputMute == null) outputMute = new LocalOutputMuteController(audioBackend(shellAudioManager()), desired);
             // A transport change does not own a new volume snapshot: all modes
             // obey this separate, user-selected output/capture policy.
             String result = outputMute.setMuted(true);
@@ -607,8 +617,10 @@ public final class ShizukuBridgeUserService extends Binder {
                 return;
             }
             if (isolationStore == null && (packageName.isEmpty() || !IsolationRecoveryJournal.hasSavedState(packageName))) return;
-            if (isolationStore().read() == null) return;
-            localIsolation = new LocalAudioIsolationController(isolationBackend(shellAudioManager()), isolationStore());
+            var saved = isolationStore().read();
+            if (saved == null) return;
+            localIsolation = saved.vendor() != null ? vendorController(shellAudioManager())
+                    : isolationController(shellAudioManager(), saved.minimumWithMic());
             isolationLease.revoke();
             scheduleAudioRecovery();
             localIsolation.setIsolated(false);
@@ -622,6 +634,7 @@ public final class ShizukuBridgeUserService extends Binder {
             if (shuttingDown) throw new IOException("privileged service is stopping");
             // Renewal cannot reapply isolation after expiry, failed cleanup, or another call.
             if (localIsolation != null && !localIsolation.restoring()
+                    && (!localIsolation.vendorMode() || pcmEvidence.duplexReady())
                     && !isolationLease.expired(isolationClock.getAsLong()))
                 isolationLease.renew(isolationClock.getAsLong());
             return "isolation_lease_checked";
@@ -643,7 +656,8 @@ public final class ShizukuBridgeUserService extends Binder {
                 recoveryTask = null;
                 return;
             }
-            if (!localIsolation.restoring() && !isolationLease.expired(isolationClock.getAsLong())) return;
+            if (!localIsolation.restoring() && !isolationLease.expired(isolationClock.getAsLong())
+                    && (!localIsolation.vendorMode() || pcmEvidence.duplexReady())) return;
             isolationLease.revoke();
             try {
                 localIsolation.setIsolated(false);
@@ -667,9 +681,29 @@ public final class ShizukuBridgeUserService extends Binder {
         nextRecoveryMillis = isolationClock.getAsLong() + delay;
     }
 
-    private LocalAudioIsolationController.Api isolationBackend(AudioManager audio) throws Exception {
-        SystemCallOutputPolicy policy = new SystemCallOutputPolicy();
-        return new LocalAudioIsolationController.Api() {
+    private LocalAudioIsolationController vendorController(AudioManager audio) throws Exception {
+        var family = VendorCallMute.detect(android.os.Build.MANUFACTURER,
+                android.os.Build.VERSION.SDK_INT >= 31 ? android.os.Build.SOC_MANUFACTURER : "",
+                android.os.Build.HARDWARE, android.os.Build.BOARD);
+        var backend = new VendorCallMute.Api() {
+            public String read(String key) throws Exception {
+                return audioOperations.run(() -> audio.getParameters(key));
+            }
+            public void write(String command) throws Exception {
+                audioOperations.run(() -> { audio.setParameters(command); return null; });
+            }
+        };
+        return new LocalAudioIsolationController(new VendorCallMute(family, backend), isolationStore());
+    }
+
+    private LocalAudioIsolationController isolationController(AudioManager audio, boolean minimumWithMic) throws Exception {
+        // The opt-in minimum strategy only uses AudioManager, even if native sink APIs are absent.
+        var api = new LocalAudioIsolationController.Api() {
+            private SystemCallOutputPolicy policy;
+            private SystemCallOutputPolicy sinks() throws Exception {
+                if (policy == null) policy = new SystemCallOutputPolicy();
+                return policy;
+            }
             public boolean microphoneMuted() throws Exception {
                 return audioOperations.run(audio::isMicrophoneMute);
             }
@@ -680,16 +714,16 @@ public final class ShizukuBridgeUserService extends Binder {
                 return audioOperations.run(() -> audio.isStreamMute(AudioManager.STREAM_VOICE_CALL));
             }
             public int index(int device) throws Exception {
-                return audioOperations.run(() -> policy.index(device));
+                return audioOperations.run(() -> sinks().index(device));
             }
             public void set(int device, int index, boolean muted) throws Exception {
-                audioOperations.run(() -> { policy.set(device, index, muted); return null; });
+                audioOperations.run(() -> { sinks().set(device, index, muted); return null; });
             }
         };
+        return new LocalAudioIsolationController(api, isolationStore(), minimumWithMic ? audioBackend(audio) : null);
     }
 
-    private LocalOutputMuteController.Backend audioBackend() throws Exception {
-        AudioManager audio = shellAudioManager();
+    private LocalOutputMuteController.Backend audioBackend(AudioManager audio) {
         return new LocalOutputMuteController.Backend() {
             public boolean isMuted() throws Exception {
                 return audioOperations.run(() -> audio.isStreamMute(AudioManager.STREAM_VOICE_CALL));
@@ -748,29 +782,35 @@ public final class ShizukuBridgeUserService extends Binder {
         // Read-only OEM queries must not monopolize the lock needed to restore local audio.
         AudioManager audio = shellAudioManager();
         LocalOutputMuteController volume = outputMute;
+        LocalAudioIsolationController isolation = localIsolation;
+        boolean minimum = (volume != null && volume.usesMinimumVolume())
+                || (isolation != null && isolation.minimumWithMic());
         return audioOperations.run(() -> "muted=" + audio.isStreamMute(AudioManager.STREAM_VOICE_CALL)
-                + " volume=" + (volume != null && volume.usesMinimumVolume()
+                + " volume=" + (minimum
                     ? audibleCallVolume(audio) : audio.getStreamVolume(AudioManager.STREAM_VOICE_CALL))
                 + " mode=" + audio.getMode() + " speaker=" + audio.isSpeakerphoneOn()
                 + " pcm=" + pcmRunning + " output_transport=" + outputStrategy + " output_policy="
-                + outputPolicyDiagnostic() + " output_fallback=" + outputFallback
-                + isolationSnapshot(audio)
+                + (isolation != null && isolation.vendorMode()
+                    ? "vendor_rx " + isolation.vendorDiagnostic(audio::getParameters)
+                    : outputPolicyDiagnostic(isolation, volume)) + " output_fallback=" + outputFallback
+                + isolationSnapshot(audio, isolation)
                 + " " + pcmEvidence.snapshot());
     }
 
     /** Called inside the bounded read operation; do not nest an audioOperations.run here. */
-    private String isolationSnapshot(AudioManager audio) throws Exception {
-        LocalAudioIsolationController current = localIsolation;
-        if (current == null) return "";
+    private String isolationSnapshot(AudioManager audio, LocalAudioIsolationController current) throws Exception {
+        if (current == null || current.vendorMode()) return "";
+        if (current.minimumWithMic()) return " mic_muted=" + audio.isMicrophoneMute();
         SystemCallOutputPolicy policy = new SystemCallOutputPolicy();
         return (current.controlsMic() ? " mic_muted=" + audio.isMicrophoneMute() : "")
                 + " earpiece_index=" + policy.index(1) + " speaker_index=" + policy.index(2);
     }
 
-    private String outputPolicyDiagnostic() {
-        LocalAudioIsolationController isolation = localIsolation;
+    private String outputPolicyDiagnostic(LocalAudioIsolationController isolation, LocalOutputMuteController current) {
+        if (isolation != null && isolation.vendorMode()) return "vendor_rx " + isolation.vendorDiagnostic();
+        if (isolation != null && isolation.minimumWithMic())
+            return "minimum_with_mic_mute minimum_volume=" + isolation.targetMinimumVolume();
         if (isolation != null) return isolation.controlsMic() ? "isolate_local" : "output_only";
-        LocalOutputMuteController current = outputMute;
         if (current != null)
             return current.policyName() + (current.usesMinimumVolume()
                     ? " minimum_volume=" + current.targetMinimumVolume() : " independent_output_control=false");
@@ -836,12 +876,14 @@ public final class ShizukuBridgeUserService extends Binder {
         LocalAudioIsolationController isolation = localIsolation;
         LocalOutputMuteController volume = outputMute;
         return "uid=" + Process.myUid()
-                + " service_revision=17"
+                + " service_revision=" + PrivilegedBridgeProtocol.SERVICE_REVISION
                 + " pcm=" + (bridgeProcess != null && bridgeProcess.isAlive() ? "running" : "stopped")
-                + " local_output=" + (isolation != null && isolation.verified() ? (isolation.controlsMic() ? "isolated" : "output_zero")
+                + " local_output=" + (isolation != null && isolation.vendorMode() ? "vendor_rx"
+                    : isolation != null && isolation.verified()
+                    ? (isolation.minimumWithMic() ? "minimum" : isolation.controlsMic() ? "isolated" : "output_zero")
                     : volume != null && volume.isVerifiedMinimum() ? "minimum"
                     : volume != null && volume.isVerifiedMuted() ? "muted" : "normal")
-                + " output_policy=" + outputPolicyDiagnostic() + " output_fallback=" + outputFallback
+                + " output_policy=" + outputPolicyDiagnostic(isolation, volume) + " output_fallback=" + outputFallback
                 + " " + pcmEvidence.snapshot();
     }
 

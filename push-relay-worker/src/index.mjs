@@ -1,3 +1,7 @@
+import {
+  privateEnabled, privateRegistrationError, privateClientRequest, checkPrivateClaim,
+  publishPrivateEvent, closePrivateRing
+} from "./private-relay.mjs";
 import { simSlots, validSIMAccountID } from "./sim-slots.mjs";
 import {
   dashboardAuthorized,
@@ -83,6 +87,10 @@ async function routeRequest(request, env) {
     }
     url.pathname = url.pathname.replace(/^\/v2\//,"/v1/");
   }
+  const isPrivate = privateEnabled(env);
+  if (isPrivate && ["/v1/feedback", "/v1/live-activities/register", "/dashboard/api/virtual-call"].includes(url.pathname)) {
+    return jsonResponse(404, { error: "unavailable on private relay" });
+  }
   if (request.method === "GET" && url.pathname === "/") {
     return Response.redirect(`${url.origin}/dashboard`, 302);
   }
@@ -139,7 +147,11 @@ async function routeRequest(request, env) {
     }
   }
   if (request.method === "GET" && url.pathname === "/healthz") {
-    return jsonResponse(200, { ok: true, service: "airsim-push-relay", version: "0.2.1", capabilities:{agent_command_routing:1,e2e_sms:1} });
+    return jsonResponse(200, { ok: true, service: "airsim-push-relay", version: "0.2.1",
+      ...(isPrivate ? { origin: env.PRIVATE_ORIGIN, wake_gateway: env.WAKE_GATEWAY_URL || "",
+                        private_bundle_id: env.ALLOWED_BUNDLE_ID } : {}),
+      capabilities: { agent_command_routing: 1, e2e_sms: 1, media_phase_stats: 1,
+        ...(isPrivate ? { private_relay: 1 } : {}) } });
   }
   const callConnect = url.pathname.match(/^\/v1\/calls\/([0-9a-f-]+)\/connect$/i);
   if (request.method === "GET" && callConnect) {
@@ -159,6 +171,13 @@ async function routeRequest(request, env) {
     return jsonResponse(405, { error: "method not allowed" });
   }
   try {
+    if (isPrivate && url.pathname === "/v1/private/claim") return await registerDevice(request, env, true);
+    if (isPrivate && ["/v1/private/events", "/v1/private/wake"].includes(url.pathname)) {
+      const input = await readJSON(request);
+      const auth = await authenticate(input, env);
+      if (auth.response) return auth.response;
+      return await privateClientRequest(env, auth.device, url.pathname, input);
+    }
     if (url.pathname === "/v1/devices/register") {
       return await registerDevice(request, env);
     }
@@ -270,7 +289,7 @@ async function enqueueDeviceCommand(request, env) {
     const callUUID = crypto.randomUUID().toLowerCase();
     const callSecret = randomToken(32);
     const callID = `outgoing-${command.command_id}`;
-    const origin = new URL(request.url).origin;
+    const origin = privateEnabled(env) ? env.PRIVATE_ORIGIN : new URL(request.url).origin;
     // Watch 当前只支持 PCM；已认证的发起方可要求向后兼容的媒体格式。
     const mediaTransport = assignedMediaTransport(
       authenticated.device, env, value.media_transport === "legacy_pcm" ? "legacy_pcm" : ""
@@ -510,7 +529,8 @@ function randomToken(byteCount) {
 }
 
 export class DeviceCommandSession {
-  constructor(state) {
+  constructor(state, env = {}) {
+    this.supportsStandby = privateEnabled(env);
     this.state = state;
     this.storage = state.storage;
     this.operations = Promise.resolve();
@@ -541,6 +561,12 @@ export class DeviceCommandSession {
   async dispatch(request) {
     const url = new URL(request.url);
     const callerAgentID = requestAgentID(request);
+    if (url.pathname === "/channel-state" && request.method === "GET") {
+      // Internal only, scoped to the authenticated device's command object.
+      return jsonResponse(200, this.state.getWebSockets("agent")
+        .filter(s => s.readyState === 1)
+        .map(s => s.deserializeAttachment()?.agent_id || "legacy"));
+    }
     if (url.pathname === "/resolve") {
       return jsonResponse(200,{target_agent_id:resolveTarget(undefined,
         this.state.getWebSockets("agent").filter(s => s.readyState === undefined || s.readyState === 1)
@@ -600,6 +626,7 @@ export class DeviceCommandSession {
           ? { rescue_due_at_ms: Date.now() + 8_000 }
           : {}),
       };
+      if (this.supportsStandby) record.retry_due_at_ms = this.commandRetryAt(record);
       await this.storage.put(key, record);
       const agents = this.agentSockets(command.target_agent_id);
       for (const socket of agents) {
@@ -684,6 +711,26 @@ export class DeviceCommandSession {
     if (typeof message !== "string" || encoder.encode(message).byteLength > 64 * 1024) return;
     let value;
     try { value = JSON.parse(message); } catch { return; }
+    if (this.supportsStandby && value?.event === "standby_v1") {
+      // Only the owning authenticated Android socket can request probes. No
+      // heartbeat, online flag or command is synthesized by the server.
+      if (typeof value.enabled !== "boolean" || (socket.readyState ?? 1) !== 1) return;
+      const attachment = socket.deserializeAttachment();
+      if (attachment?.role !== "agent" || !attachment.agent_id) return;
+      if (value.enabled) {
+        const now = Date.now();
+        attachment.probe_at_ms ??= now + 60_000;
+        attachment.probe_until_ms = now + 185_000;
+        socket.serializeAttachment(attachment);
+        await this.scheduleEarlier(attachment.probe_at_ms);
+      } else if (attachment.probe_at_ms) {
+        delete attachment.probe_at_ms;
+        delete attachment.probe_until_ms;
+        socket.serializeAttachment(attachment);
+        await this.scheduleNextPendingAlarm({ preserveEarlier: true });
+      }
+      return;
+    }
     if (!UUID_PATTERN.test(value?.command_id || "") ||
         !["completed", "failed"].includes(value?.status)) return;
     if (socket.readyState !== undefined && socket.readyState !== 1) return;
@@ -768,6 +815,7 @@ export class DeviceCommandSession {
   alarm() { return this.serialize(() => this.handleAlarm()); }
 
   async handleAlarm() {
+    if (this.supportsStandby) this.standbyDeadline(Date.now());
     const records = await this.storage.list({ prefix: "command:" });
     const now = Date.now();
     for (const [key, record] of records) {
@@ -781,10 +829,15 @@ export class DeviceCommandSession {
         await this.storage.put(key, record);
         continue;
       }
+      // The same alarm drives private probes and command retries. A probe or
+      // another agent's retry must never redeliver a fresh answer command.
       if (this.rescueDue(record, now)) {
         await this.createRescue(record, agents, now);
+      } else if (this.supportsStandby && record.retry_due_at_ms > now) {
+        continue;
       }
       record.retry_count = Number(record.retry_count || 0) + 1;
+      if (this.supportsStandby) record.retry_due_at_ms = this.commandRetryAt(record);
       for (const socket of agents) {
         try {
           socket.send(JSON.stringify(record.command));
@@ -822,6 +875,7 @@ export class DeviceCommandSession {
       retry_count: 0,
       expires_at_ms: parent.expires_at_ms,
     };
+    if (this.supportsStandby) record.retry_due_at_ms = this.commandRetryAt(record);
     parent.rescue_command_id = commandID;
     await this.storage.put(`command:${parent.command.command_id}`, parent);
     for (const socket of agents) {
@@ -837,38 +891,80 @@ export class DeviceCommandSession {
     await this.storage.put(`command:${commandID}`, record);
   }
 
+  // Probe leases live only on a single connection. Stop if the device no
+  // longer renews, and never replay pulses missed during a service restart.
+  standbyDeadline(sendAt = null) {
+    let next = Number.POSITIVE_INFINITY;
+    for (const socket of this.state.getWebSockets("agent")) {
+      if ((socket.readyState ?? 1) !== 1) continue;
+      const a = socket.deserializeAttachment();
+      if (!a?.probe_at_ms || !a.agent_id) continue;
+      if (sendAt !== null && a.probe_at_ms <= sendAt) {
+        // Retire expired or failed leases, or the old deadline would
+        // immediately re-arm this alarm until the peer disappears.
+        let sent = false;
+        if (sendAt < a.probe_until_ms) {
+          try {
+            socket.send('{"event":"heartbeat_probe_v1"}');
+            sent = true;
+          } catch {}
+        }
+        if (sent) {
+          a.probe_at_ms = sendAt + 60_000;
+        } else {
+          delete a.probe_at_ms;
+          delete a.probe_until_ms;
+        }
+        socket.serializeAttachment(a);
+        if (!sent) continue;
+      }
+      next = Math.min(next, a.probe_at_ms);
+    }
+    return next;
+  }
+
+  async scheduleEarlier(when) {
+    const current = await this.storage.getAlarm();
+    if (current == null || current > when) await this.storage.setAlarm(when);
+  }
+
+  commandRetryAt(record) {
+    const retries = Math.max(0, Number(record.retry_count || 0));
+    const delays = [1_000, 2_000, 4_000, 8_000];
+    return Math.min(Date.now() + delays[Math.min(retries, delays.length - 1)], record.expires_at_ms);
+  }
+
   async scheduleAlarm(record) {
     if (!["pending", "delivered"].includes(record?.status) ||
         typeof this.storage.setAlarm !== "function") return;
-    const retries = Math.max(0, Number(record.retry_count || 0));
-    const delays = [1_000, 2_000, 4_000, 8_000];
-    const delay = delays[Math.min(retries, delays.length - 1)];
-    const when = Math.min(Date.now() + delay, record.expires_at_ms);
-    await this.storage.setAlarm(when);
+    const when = record.retry_due_at_ms ?? this.commandRetryAt(record);
+    if (this.supportsStandby) await this.scheduleEarlier(when);
+    else await this.storage.setAlarm(when);
   }
 
-  async scheduleNextPendingAlarm() {
+  async scheduleNextPendingAlarm({ preserveEarlier = false } = {}) {
     if (typeof this.storage.setAlarm !== "function") return;
     const records = await this.storage.list({ prefix: "command:" });
     const pending = [...records.values()].filter((record) =>
       ["pending", "delivered"].includes(record?.status));
-    if (pending.length === 0) {
+    const probeAt = this.supportsStandby ? this.standbyDeadline() : Number.POSITIVE_INFINITY;
+    if (pending.length === 0 && !Number.isFinite(probeAt)) {
       if (typeof this.storage.deleteAlarm === "function") await this.storage.deleteAlarm();
       return;
     }
     const next = pending.reduce((minimum, record) => {
-      const retries = Math.max(0, Number(record.retry_count || 0));
-      const delays = [1_000, 2_000, 4_000, 8_000];
       const candidate = Math.min(
-        Date.now() + delays[Math.min(retries, delays.length - 1)],
+        record.retry_due_at_ms ?? this.commandRetryAt(record),
         Number.isFinite(record.rescue_due_at_ms) && !record.rescue_command_id
           ? record.rescue_due_at_ms
           : Number.POSITIVE_INFINITY,
         record.expires_at_ms,
       );
       return Math.min(minimum, candidate);
-    }, Number.POSITIVE_INFINITY);
-    if (Number.isFinite(next)) await this.storage.setAlarm(next);
+    }, probeAt);
+    if (!Number.isFinite(next)) return;
+    if (preserveEarlier && pending.length) await this.scheduleEarlier(next);
+    else await this.storage.setAlarm(next);
   }
 }
 
@@ -941,6 +1037,19 @@ function mediaTraceTag(id) {
   return typeof id === "string" && UUID_PATTERN.test(id) ? id.slice(0, 8).toLowerCase() : "";
 }
 
+// Observe transport only. Ringback, short transitions and calls without an
+// explicit carrier signal must never count as missing caller speech.
+function uplinkObservation(stats, elapsed) {
+  if (stats.carrier_phase !== "active" || !stats.owner || elapsed < 4500
+      || stats.downlink.tx_frames < 125) return "unclassified";
+  const up = stats.uplink;
+  if (up.wrong_owner || up.invalid || up.no_owner) return "rejected_or_invalid";
+  if (!up.rx_frames) return "no_ingress";
+  if (up.no_peer) return "missing_peer";
+  if (up.write_failed) return "send_failed";
+  return up.rx_frames * 20 < elapsed * 0.75 ? "sparse" : "enqueued";
+}
+
 export class CallMediaSession {
   constructor(state, env) {
     this.state = state;
@@ -948,6 +1057,8 @@ export class CallMediaSession {
     // A Durable Object is scoped to a single call. Counters are best effort
     // across hibernation; keep the media path free of timers and storage writes.
     this.mediaWindow = null;
+    this.carrierPhase = "unknown";
+    this.phaseAgent = null;
   }
 
   async fetch(request) {
@@ -980,7 +1091,11 @@ export class CallMediaSession {
     });
     this.state.acceptWebSocket(server, [role]);
     if (inheritsOwnership) this.mediaStats(server.deserializeAttachment(), role).inherited++;
-    if (role === "agent") this.flushPendingControls(server);
+    if (role === "agent") {
+      this.resetCarrierPhase();
+      this.phaseAgent = server;
+      this.flushPendingControls(server);
+    }
     this.broadcastStatus("peer_connected", role);
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -1005,6 +1120,7 @@ export class CallMediaSession {
       return;
     }
     const outbound = role === "agent" ? message : bindMediaOwner(message, role);
+    if (role === "agent" && !binary) this.observeCarrierPhase(socket, attachment, message, owner);
     const control = role === "agent" ? null : callControlMetadata(outbound);
     if (control) this.logControl("received", attachment, control);
     const peers = this.mediaPeers(role, owner);
@@ -1098,11 +1214,48 @@ export class CallMediaSession {
     return [...this.state.getWebSockets("watch"), ...this.state.getWebSockets("iphone")];
   }
 
+  // Only the authenticated Agent's matching identity can label a window.
+  // The label is best effort and never drives routing, ownership or controls.
+  observeCarrierPhase(socket, attachment, message, owner) {
+    if (this.phaseAgent && socket !== this.phaseAgent) return;
+    let control;
+    try { control = JSON.parse(message); } catch { return; }
+    if (!attachment.callID || !attachment.callUUID || typeof control?.call_uuid !== "string" || control.action != null
+        || control.call_uuid.toLowerCase() !== attachment.callUUID.toLowerCase()
+        || control.call_id !== attachment.callID || control.generation !== attachment.generation) return;
+    let phase;
+    if (control.status === "active") {
+      if (control.carrier_state != null && !["held", "active"].includes(control.carrier_state)) return;
+      phase = control.carrier_state === "held" ? "held" : "active";
+    } else if (["early_media", "early_media_ready_v1"].includes(control.status)
+        && this.carrierPhase === "unknown") {
+      phase = "early";
+    } else return;
+    if (phase === this.carrierPhase) return;
+    this.phaseAgent = socket;
+    const previous = this.mediaWindow;
+    if (previous && (previous.uplink.packets || previous.downlink.packets)) {
+      this.flushMediaStats("phase_changed");
+    }
+    this.carrierPhase = phase;
+    const next = this.mediaStats(attachment, owner);
+    next.carrier_phase = phase;
+    next.started = Date.now();
+  }
+
+  resetCarrierPhase(socket) {
+    if (socket && socket !== this.phaseAgent) return;
+    this.flushMediaStats("agent_changed");
+    this.phaseAgent = null;
+    this.carrierPhase = "unknown";
+  }
+
   mediaStats(attachment, owner) {
     if (this.mediaWindow && this.mediaWindow.owner !== owner) this.flushMediaStats("owner_changed");
     if (!this.mediaWindow) {
       this.mediaWindow = {
         started: Date.now(), call_tag: mediaTraceTag(attachment.callUUID),
+        carrier_phase: this.carrierPhase,
         owner, claimed: 0, inherited: 0, uplink: mediaCounters(), downlink: mediaCounters(),
       };
     }
@@ -1137,15 +1290,18 @@ export class CallMediaSession {
     if (!this.mediaWindow) return;
     const { started, ...summary } = this.mediaWindow;
     this.mediaWindow = null;
+    const elapsed = Math.max(0, Date.now() - started);
     console.log(JSON.stringify({
       event: "call_media_stats", stage, ...summary, owner: summary.owner || "none",
-      disconnected_role: disconnectedRole, elapsed_ms: Math.max(0, Date.now() - started),
+      disconnected_role: disconnectedRole, elapsed_ms: elapsed,
+      uplink_observation: uplinkObservation(summary, elapsed),
     }));
   }
 
   webSocketClose(socket, code, reason) {
     const role = socket.deserializeAttachment()?.role || "unknown";
     this.flushMediaStats("close", role);
+    if (role === "agent") this.resetCarrierPhase(socket);
     try { socket.close(code, reason); } catch {}
     this.broadcastStatus("peer_disconnected", role);
   }
@@ -1164,6 +1320,7 @@ export class CallMediaSession {
   webSocketError(socket) {
     const role = socket.deserializeAttachment()?.role || "unknown";
     this.flushMediaStats("error", role);
+    if (role === "agent") this.resetCarrierPhase(socket);
     try { socket.close(1011, "media relay error"); } catch {}
     this.broadcastStatus("peer_disconnected", role);
   }
@@ -1209,13 +1366,19 @@ function callControlReceipt(status, control) {
   return JSON.stringify({ status, ...(control || {}) });
 }
 
-async function registerDevice(request, env) {
+async function registerDevice(request, env, claim = false) {
   const device = await readJSON(request);
-  const validationError = validateRegistration(device, env.ALLOWED_BUNDLE_ID);
+  const invite = device.invite;
+  if (claim) delete device.invite;
+  const validationError = privateEnabled(env) ? privateRegistrationError(device, env.ALLOWED_BUNDLE_ID)
+    : validateRegistration(device, env.ALLOWED_BUNDLE_ID);
   if (validationError) return jsonResponse(400, { error: validationError });
 
   const secretHash = await sha256Hex(device.device_secret);
   const existing = await readDeviceRecord(env, device.device_id.trim());
+  if (privateEnabled(env) && (claim ? !await checkPrivateClaim(env, device, invite) : !existing)) {
+    return jsonResponse(403, { error: "valid invitation required" });
+  }
   if (existing && !constantTimeEqual(existing.secret_hash, secretHash)) {
     return jsonResponse(401, { error: "device authentication failed" });
   }
@@ -1284,7 +1447,7 @@ async function receiveCall(request, env) {
   const authenticated = await authenticate(call, env);
   if (authenticated.response) return authenticated.response;
   const agentID = routingV2(request) ? parseAgentID(call.agent_id) : null;
-  if (!authenticated.device.voip_token && !authenticated.device.watch_voip_token) {
+  if (!privateEnabled(env) && !authenticated.device.voip_token && !authenticated.device.watch_voip_token) {
     return jsonResponse(409, { error: "VoIP token unavailable" });
   }
 
@@ -1299,6 +1462,10 @@ async function receiveCall(request, env) {
   const mediaTransport = assignedMediaTransport(authenticated.device, env, call.media_transport);
   if (call.event !== "incoming_call" || !nonEmpty(call.call_id) ||
       !UUID_PATTERN.test(call.call_uuid || "") || !Number.isFinite(expiresAt) ||
+      (privateEnabled(env) && (!agentID || !mediaReady || expiresAt <= now || call.call_id.length > 256 ||
+        typeof call.expires_at !== "string" || call.expires_at.length > 64 ||
+        (call.issued_at != null && (typeof call.issued_at !== "string" || call.issued_at.length > 64)) ||
+        stringValue(call.caller_name).length > 128 || stringValue(call.number).length > 128)) ||
       (callSecretSupplied && !mediaReady) ||
       expiresAt <= now - 5_000 || expiresAt > now + 120_000) {
     return jsonResponse(400, { error: "invalid incoming call" });
@@ -1326,7 +1493,8 @@ async function receiveCall(request, env) {
     console.warn("incoming call lifecycle rejected", { reason: lifecycle.reason });
     return jsonResponse(409, { accepted: false, reason: lifecycle.reason, lifecycle: lifecycle.snapshot });
   }
-  await bestEffortWriteRelayState(env, lifecycleKey, JSON.stringify(lifecycle.snapshot), 5 * 60 * 60);
+  const storeCall = privateEnabled(env) ? writeRelayState : bestEffortWriteRelayState;
+  await storeCall(env, lifecycleKey, JSON.stringify(lifecycle.snapshot), 5 * 60 * 60);
 
   const voipDedupeKey = `dedupe:call:voip:${authenticated.device.device_id}:${call.call_uuid}`;
   const watchDedupeKey = `dedupe:call:watch:${authenticated.device.device_id}:${call.call_uuid}`;
@@ -1347,9 +1515,9 @@ async function receiveCall(request, env) {
   const activityDuplicate = !activityToken || Boolean(await bestEffortReadRelayState(env, activityDedupeKey));
   let activityPushed = false;
 
-  const mediaURL = `${new URL(request.url).origin.replace(/^http/, "ws")}/v1/calls/${call.call_uuid}/connect`;
+  const mediaURL = `${(privateEnabled(env) ? env.PRIVATE_ORIGIN : new URL(request.url).origin).replace(/^http/, "ws")}/v1/calls/${call.call_uuid}/connect`;
   if (mediaReady) {
-    await bestEffortWriteRelayState(env, `call:${call.call_uuid}`, JSON.stringify({
+    await storeCall(env, `call:${call.call_uuid.toLowerCase()}`, JSON.stringify({
       device_id: authenticated.device.device_id,
       call_id: call.call_id,
       call_uuid: call.call_uuid.toLowerCase(),
@@ -1377,6 +1545,11 @@ async function receiveCall(request, env) {
     ...(mediaReady ? { call_secret: call.call_secret, media_url: mediaURL } : {}),
     media_transport: mediaTransport,
   };
+
+  if (privateEnabled(env)) {
+    return publishPrivateEvent(env, call, "call", { ...voipPayload,
+      slot_index: Number.isInteger(call.slot_index) ? call.slot_index : -1 });
+  }
 
   let voipPushed = false;
   let watchPushed = false;
@@ -1531,7 +1704,7 @@ async function receiveSMS(request, env) {
   const message = await readJSON(request);
   const authenticated = await authenticate(message, env);
   if (authenticated.response) return authenticated.response;
-  if (!authenticated.device.alert_token) {
+  if (!privateEnabled(env) && !authenticated.device.alert_token) {
     return jsonResponse(409, { error: "alert token unavailable" });
   }
 
@@ -1540,6 +1713,9 @@ async function receiveSMS(request, env) {
   const envelope = encrypted ? parseE2EEnvelope(message.e2e) : null;
   if (encrypted && !envelope) return jsonResponse(400, { error: "invalid encrypted SMS" });
 
+  if (privateEnabled(env) && (typeof message.timestamp !== "string" || message.timestamp.length > 64)) {
+    return jsonResponse(400, { error: "invalid incoming SMS" });
+  }
   const timestamp = Date.parse(message.timestamp);
   const now = Date.now();
   if (message.event !== "incoming_sms" || !nonEmpty(message.delivery_id) ||
@@ -1561,6 +1737,15 @@ async function receiveSMS(request, env) {
     agentID: stringValue(message.agent_id), deliveryID: message.delivery_id,
     timing, envelope, history,
   });
+  if (privateEnabled(env)) {
+    if (!encryptedPayload || message.delivery_id.length > 256 ||
+        Object.keys(message).some(key => !["event","device_id","device_secret","agent_id","delivery_id",
+          "timestamp","received_at_ms","e2e"].includes(key)) ||
+        Object.keys(message.e2e).some(key => !["v","n","ct","kid"].includes(key)))
+      return jsonResponse(400, { error: "invalid encrypted SMS" });
+    parseAgentID(message.agent_id);
+    return publishPrivateEvent(env, message, "sms", encryptedPayload, { history });
+  }
   // The Relay cannot shorten ciphertext, so an envelope that can never fit is rejected here,
   // before its delivery ID is marked as seen. Android drops an SMS only on the Relay's exact
   // 400 bodies (CloudSMSUploader.rejected), so both e2e error strings are an interface: keep them.
@@ -1672,7 +1857,7 @@ async function receiveAgentHeartbeat(request, env) {
   return jsonResponse(202, { received: true });
 }
 
-function deviceStatusResponse(heartbeats) {
+function deviceStatusResponse(heartbeats, diagnostics = null) {
   const now = Date.now();
   const onlineWindowMS = 150_000;
   const agents = heartbeats
@@ -1680,6 +1865,10 @@ function deviceStatusResponse(heartbeats) {
     .sort((left, right) => right.received_at_ms - left.received_at_ms)
     .map((item) => {
       const { received_at_ms: receivedAtMS, ...status } = item;
+      if (diagnostics) {
+        status.heartbeat_age_ms = Math.max(0, now - receivedAtMS);
+        if (diagnostics.connected) status.command_connected = diagnostics.connected.has(status.agent_id);
+      }
       return { ...status, cloud_online: now - receivedAtMS <= onlineWindowMS };
     });
   const heartbeat = heartbeats
@@ -1725,14 +1914,26 @@ async function receiveDeviceStatus(request, env) {
     if (authenticated.response) return authenticated.response;
     heartbeats = await readAgentHeartbeatsFromKV(env, authenticated.device.device_id);
   }
-  return deviceStatusResponse(heartbeats);
+  if (!privateEnabled(env)) return deviceStatusResponse(heartbeats);
+  // Missing command diagnostics must not turn a successful heartbeat query into an outage.
+  let connected;
+  if (heartbeats.length && env.COMMANDS && kvDeviceID) {
+    try {
+      const stub = env.COMMANDS.get(env.COMMANDS.idFromName(kvDeviceID));
+      const response = await stub.fetch(new Request("https://commands.internal/channel-state", {
+        signal: AbortSignal.timeout(1200),
+      }));
+      if (response.ok) connected = new Set(await response.json());
+    } catch { /* Older/unavailable command object: report unknown, not disconnected. */ }
+  }
+  return deviceStatusResponse(heartbeats, { connected });
 }
 
 async function receiveCallOwner(request, env) {
   const event = await readJSON(request);
   const authenticated = await authenticate(event, env);
   if (authenticated.response) return authenticated.response;
-  if (!authenticated.device.alert_token) {
+  if (!privateEnabled(env) && !authenticated.device.alert_token) {
     return jsonResponse(409, { error: "alert token unavailable" });
   }
   if (event.event !== "call_owner" || !nonEmpty(event.call_id) ||
@@ -1742,6 +1943,14 @@ async function receiveCallOwner(request, env) {
   }
   const generation = Number.isInteger(event.generation) && event.generation > 0 ? event.generation : 1;
   const agentID = stringValue(event.agent_id);
+  if (privateEnabled(env)) {
+    const call = await readRelayRecord(env, "call:" + event.call_uuid.toLowerCase());
+    if (event.call_id.length > 256 || stringValue(event.number).length > 128 || stringValue(event.timestamp).length > 64)
+      return jsonResponse(400, {error:"invalid call owner"});
+    if (!call || call.device_id !== event.device_id || call.call_id !== event.call_id ||
+        !matchesTarget(call.agent_id, parseAgentID(agentID)) ||
+        call.generation !== generation) return jsonResponse(403, {error:"invalid call owner"});
+  }
   const scope = JSON.stringify([authenticated.device.device_id, agentID, event.call_uuid, generation]);
   const dedupeKey = `dedupe:owner:${scope}:${event.phase}`;
   if (await readRelayState(env, dedupeKey)) return jsonResponse(202, { duplicate: true });
@@ -1783,6 +1992,7 @@ async function receiveCallOwner(request, env) {
     payload.aps.category = "AIRSIM_MISSED_CALL";
     payload.aps["thread-id"] = `airsim-call-${event.call_uuid}`;
   }
+  if (privateEnabled(env)) return publishPrivateEvent(env, event, "owner", payload);
   try {
     await sendAPNs(env, authenticated.device, authenticated.device.alert_token, {
       topic: authenticated.device.bundle_id,
@@ -1867,6 +2077,12 @@ async function receiveCallState(request, env) {
     return jsonResponse(409, { accepted: false, reason: transition.reason, lifecycle: transition.snapshot });
   }
   await writeRelayState(env, lifecycleKey, JSON.stringify(transition.snapshot), 5 * 60 * 60);
+  if (privateEnabled(env)) {
+    if (["active","ended","failed"].includes(event.phase)) {
+      await closePrivateRing(env, event, agentID, event.call_uuid, generation);
+    }
+    return jsonResponse(202, { accepted: true, lifecycle: transition.snapshot });
+  }
   const dedupeKey = `dedupe:call-state:${authenticated.device.device_id}:${event.call_uuid}:${generation}:${event.phase}`;
   if (await readRelayState(env, dedupeKey)) return jsonResponse(202, { duplicate: true });
   const currentActivity = await readRelayRecord(
@@ -2045,6 +2261,9 @@ function liveActivityPayload({ event, callID, number, displayName, phase, starte
 }
 
 async function authenticate(event, env) {
+  if (privateEnabled(env) && (typeof event.device_id !== "string" || !/^[0-9a-f]{32}$/.test(event.device_id))) {
+    return { response: jsonResponse(401, { error: "unauthorized" }) };
+  }
   if (!nonEmpty(event.device_id) || typeof event.device_secret !== "string") {
     return { response: jsonResponse(401, { error: "unauthorized" }) };
   }
@@ -2058,6 +2277,7 @@ async function authenticate(event, env) {
 }
 
 export async function sendAPNs(env, device, token, options) {
+  if (privateEnabled(env)) throw new Error("direct APNs disabled");
   const body = JSON.stringify(options.payload);
   if (encoder.encode(body).byteLength > MAX_APNS_PAYLOAD_BYTES) {
     throw new Error("APNs payload too large");

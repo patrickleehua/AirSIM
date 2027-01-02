@@ -41,6 +41,30 @@ final class StandaloneCloudMediaManager implements Closeable {
     private final CloudCallRetryPolicy.IncomingIdentities<Descriptor> incomingIdentities =
             new CloudCallRetryPolicy.IncomingIdentities<>();
 
+    private static CloudSession currentSession() {
+        var manager = instance;
+        if (manager == null) return null;
+        synchronized (manager.lock) { return manager.active; }
+    }
+
+    static void networkChanged() {
+        CloudSession session = currentSession();
+        // Only drop the old transport. The same call identity and retry budget survive.
+        if (session != null && session.running) closeSocket(session.webSocket);
+    }
+
+    static String mediaState() {
+        CloudSession session = currentSession();
+        if (session == null || !session.running || !session.relayGeneration.isCurrent()) return "idle";
+        if (session.webSocket == null) return "connecting";
+        if (!session.mediaStarted) return "waiting";
+        UplinkCounters counters = session.ingress;
+        long now = android.os.SystemClock.elapsedRealtime();
+        boolean up = counters.lastUp >= 0 && now - counters.lastUp < 3_000;
+        boolean down = counters.lastDown >= 0 && now - counters.lastDown < 3_000;
+        return up && down ? "duplex" : up ? "uplink" : down ? "downlink" : "preparing";
+    }
+
     private static String incomingKey(JSONObject registration, String androidID) {
         return registration.optString("relay_url") + "\n" + registration.optString("device_id") + "\n" + androidID;
     }
@@ -150,9 +174,12 @@ final class StandaloneCloudMediaManager implements Closeable {
                     .put("media_transport", "legacy_pcm");
             // Keep ringing latency bounded; a failed call event stays queued for
             // the priority retry path instead of blocking the agent loop for 15s.
-            postRelay(registration, relay, "/v2/events/call", payload, 5_000);
-            // A call can end while HTTP is outstanding; never start its media afterward.
-            if (CallRepository.state(androidID) == android.telecom.Call.STATE_RINGING) start(descriptor, generation);
+            try (var announce = RelayPower.sync(context)) {
+                announce.ensure(android.os.SystemClock.elapsedRealtime());
+                postRelay(registration, relay, "/v2/events/call", payload, 5_000);
+                // A call can end while HTTP is outstanding. Do not start media afterward.
+                if (CallRepository.state(androidID) == android.telecom.Call.STATE_RINGING) start(descriptor, generation);
+            }
         } else if (descriptor != null && descriptor.androidID.isEmpty()) {
             bindOutgoing(descriptor);
             synchronized (lock) {
@@ -312,6 +339,7 @@ final class StandaloneCloudMediaManager implements Closeable {
         final AtomicLong invalid = new AtomicLong();
         final AtomicLong transitionDrop = new AtomicLong();
         final AtomicLong accepted = new AtomicLong();
+        volatile long lastUp = -1, lastDown = -1;
 
         String summary() {
             return " ws_rx_packets=" + received.get() + " ws_invalid_packets=" + invalid.get()
@@ -321,6 +349,7 @@ final class StandaloneCloudMediaManager implements Closeable {
 
     private final class CloudSession implements Runnable, Closeable {
         final Descriptor descriptor;
+        final RelayPowerLease power = RelayPower.call(context);
         final CloudCallRetryPolicy.MediaRetry mediaRetry = new CloudCallRetryPolicy.MediaRetry();
         final RelayEgressGate.Generation relayGeneration;
         volatile boolean running = true;
@@ -336,6 +365,7 @@ final class StandaloneCloudMediaManager implements Closeable {
         volatile boolean mediaStarted;
         volatile boolean earlyMediaAccepted;
         private StandaloneWebSocket carrierActiveOwner;
+        private boolean lastCarrierHeld;
         private volatile CloudPCMAudioQueue.Policy audioBufferPolicy = CloudPCMAudioQueue.Policy.automatic();
         private boolean audioBufferPolicyReceived;
         final long earlyMediaDeadline = System.nanoTime() + 120_000_000_000L;
@@ -348,8 +378,14 @@ final class StandaloneCloudMediaManager implements Closeable {
         }
 
         @Override public void run() {
+            try { connectAndStream(); }
+            finally { power.close(); }
+        }
+
+        private void connectAndStream() {
             int reconnectFailures = 0;
             while (running && relayGeneration.isCurrent()) {
+                power.ensure(android.os.SystemClock.elapsedRealtime());
                 StandaloneWebSocket owner = null;
                 boolean connected = false;
                 try {
@@ -433,6 +469,8 @@ final class StandaloneCloudMediaManager implements Closeable {
                         counters.transitionDrop.incrementAndGet();
                     } else {
                         counters.accepted.incrementAndGet();
+                        counters.lastUp = android.os.SystemClock.elapsedRealtime();
+                        power.ensure(counters.lastUp);
                     }
                     continue;
                 }
@@ -507,11 +545,20 @@ final class StandaloneCloudMediaManager implements Closeable {
 
         private synchronized void publishCarrierActive(StandaloneWebSocket owner, boolean replay) {
             if (owner == null || !running || webSocket != owner || !mediaStarted
-                    || !relayGeneration.isCurrent() || !duplexEligible()
-                    || (!replay && carrierActiveOwner == owner)) return;
+                    || !relayGeneration.isCurrent()) return;
+            int state = CallRepository.state(descriptor.androidID);
+            boolean held = state == android.telecom.Call.STATE_HOLDING;
+            if (!held && state != android.telecom.Call.STATE_ACTIVE) return;
+            if (mediaPump != null) mediaPump.setHeld(held);
+            boolean phaseChanged = carrierActiveOwner != owner || lastCarrierHeld != held;
+            if (!replay && !phaseChanged) return;
+            // Replaying an answer confirms signaling only. Keep the running PCM
+            // watchdog unless the owner or the carrier phase really changed.
+            if (phaseChanged) observedUplink = null;
             try {
-                owner.writeText(status("active", ""));
+                owner.writeText(activeStatus(held));
                 carrierActiveOwner = owner;
+                lastCarrierHeld = held;
                 BridgeLog.info("standalone_cloud_carrier_active call_uuid="
                         + DebugRedactor.safeIdentifier(descriptor.callUUID) + " replay=" + replay);
             } catch (Exception error) {
@@ -555,7 +602,7 @@ final class StandaloneCloudMediaManager implements Closeable {
                 for (String value : new String[]{"active", "uplink_stalled"}) {
                     if (!ownsDuplex(owner, connection) || up.get() != bytes
                             || CallRepository.state(descriptor.androidID) != android.telecom.Call.STATE_ACTIVE) return;
-                    owner.writeText(status(value, ""));
+                    owner.writeText(value.equals("active") ? activeStatus(false) : status(value, ""));
                 }
             } catch (Exception error) {
                 BridgeLog.error("standalone_cloud_uplink_hint_failed", error);
@@ -668,6 +715,8 @@ final class StandaloneCloudMediaManager implements Closeable {
                                     if (!running || pcm != next || webSocket != owner
                                             || (rxOnly ? !earlyEligible() : !duplexEligible())) return;
                                     owner.writeBinary(encodePCM(frame));
+                                    counters.lastDown = android.os.SystemClock.elapsedRealtime();
+                                    power.ensure(counters.lastDown);
                                     diagnosticDown.addAndGet(frame.length);
                                     if (first[0]) {
                                         first[0] = false;
@@ -682,6 +731,8 @@ final class StandaloneCloudMediaManager implements Closeable {
                                     }
                                 }, sessions, rxOnly, audioBufferPolicy);
                                 mediaPump.observe(telemetry, null, diagnosticUp);
+                                if (!rxOnly) mediaPump.setHeld(CallRepository.state(descriptor.androidID)
+                                        == android.telecom.Call.STATE_HOLDING);
                                 PCMRelayTelemetry.ready(telemetry);
                                 mediaPump.start();
                                 // Bind the replacement first: no moment without an owner,
@@ -768,6 +819,12 @@ final class StandaloneCloudMediaManager implements Closeable {
             return java.util.Arrays.copyOfRange(wire, 20, wire.length);
         }
 
+        private String activeStatus(boolean held) throws Exception {
+            return new JSONObject(status("active", ""))
+                    .put("carrier_state", held ? "held" : "active")
+                    .put("uplink_bundle_frames", 4).toString();
+        }
+
         private String status(String value, String message) throws Exception {
             JSONObject result = new JSONObject().put("status", value).put("call_id", descriptor.callID)
                     .put("call_uuid", descriptor.callUUID).put("generation", descriptor.generation);
@@ -777,6 +834,7 @@ final class StandaloneCloudMediaManager implements Closeable {
 
         @Override public synchronized void close() {
             running = false;
+            power.close();
             mediaStarted = false;
             synchronized (descriptor) {
                 if (descriptor.outgoingObservation != null) descriptor.outgoingObservation.close();

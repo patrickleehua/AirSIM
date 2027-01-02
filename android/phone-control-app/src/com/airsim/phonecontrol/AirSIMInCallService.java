@@ -9,6 +9,7 @@ import android.os.Handler;
 import android.os.Looper;
 
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -22,6 +23,7 @@ public final class AirSIMInCallService extends InCallService {
 	private final Map<Call, String> callStates = new ConcurrentHashMap<>();
     private final AtomicLong events = new AtomicLong();
     private final CallEventDeduplicator deduplicator = new CallEventDeduplicator();
+    private final CarrierReleaseEvidence.Scope releaseScope = new CarrierReleaseEvidence.Scope();
 	private LocalCallAudioController localAudio;
 
     private final RemoteOutputTail outputTail = new RemoteOutputTail();
@@ -34,8 +36,7 @@ public final class AirSIMInCallService extends InCallService {
         if (state != null && state.getRoute() == lastAudioRoute) return;
         if (state != null) lastAudioRoute = state.getRoute();
         updateLocalAudioPolicy();
-        // Reassert only the selected capture-safe policy, through the same
-        // Root/Shizuku coordinator. This never adds a global microphone mute.
+        // Reassert only the already-owned policy through the same Root/Shizuku coordinator.
         localAudio.reassertIfSilencing();
     }
 
@@ -62,6 +63,7 @@ public final class AirSIMInCallService extends InCallService {
 
     @Override
     public void onCallRemoved(Call call) {
+        long observedAt = System.currentTimeMillis();
         String callId = CallRepository.id(call);
         CallRepository.revokeEarlyMedia(callId);
         CallDiagnostics.changed(this, callId, direction(call), "ended");
@@ -73,7 +75,9 @@ public final class AirSIMInCallService extends InCallService {
                 + " disconnect_code=" + (disconnect == null ? "none" : disconnect.getCode()));
         boolean missed = "incoming".equals(direction(call))
                 && (details == null || details.getConnectTimeMillis() == 0);
-        emit(callId, direction(call), "ended", number(call), slotIndex(call), missed);
+        int slot = slotIndex(call);
+        emit(callId, direction(call), "ended", number(call), slot, missed,
+                releaseProbe(callId, direction(call), details, slot, observedAt));
 		deduplicator.remove(callId);
 		callStates.remove(call);
 		updateLocalAudioPolicy();
@@ -85,6 +89,7 @@ public final class AirSIMInCallService extends InCallService {
     }
 
     private void emit(Call call, int state) {
+        long observedAt = System.currentTimeMillis();
         CallRepository.earlyMediaCallStateChanged(CallRepository.id(call), state);
         String wireState = TelecomStateMapper.toWireState(state);
         CallDiagnostics.changed(this, CallRepository.id(call), direction(call), wireState);
@@ -106,7 +111,11 @@ public final class AirSIMInCallService extends InCallService {
 			boolean missed = "incoming".equals(callDirection)
                     && (wireState.equals("ended") || wireState.equals("ending"))
                     && (details == null || details.getConnectTimeMillis() == 0);
-			emit(callId, callDirection, wireState, callNumber, slotIndex(call), missed);
+            int slot = slotIndex(call);
+            if (state == Call.STATE_ACTIVE) releaseScope.activeSlot(callId, slot);
+            emit(callId, callDirection, wireState, callNumber, slot, missed,
+                    state == Call.STATE_DISCONNECTED
+                            ? releaseProbe(callId, callDirection, details, slot, observedAt) : null);
 		}
     }
 
@@ -117,7 +126,8 @@ public final class AirSIMInCallService extends InCallService {
         String policy = AppConfig.callAudioVolumePolicy(this);
         boolean isolateLocal = "isolate_local".equals(policy);
         boolean outputOnly = "output_only".equals(policy);
-        boolean allowDialing = !isolateLocal && (outputOnly
+        boolean vendor = "vendor_rx".equals(policy);
+        boolean allowDialing = !vendor && !isolateLocal && !"minimum_with_mic_mute".equals(policy) && (outputOnly
                 || !"samsung".equalsIgnoreCase(android.os.Build.MANUFACTURER));
         for (Map.Entry<Call, String> item : callStates.entrySet()) {
             if (!"ended".equals(item.getValue())) liveCalls.add(CallRepository.id(item.getKey()));
@@ -126,7 +136,7 @@ public final class AirSIMInCallService extends InCallService {
             // as permission to re-mute while hangup/media cleanup is still asynchronous.
             if (item.getKey().getState() != Call.STATE_DISCONNECTING
                     && ((allowDialing && "dialing".equals(item.getValue())) || "active".equals(item.getValue())
-                    || "held".equals(item.getValue()))) relayingAudio = true;
+                    || (!vendor && "held".equals(item.getValue())))) relayingAudio = true;
         }
         java.util.Collections.sort(liveCalls);
         String transports = RemoteAudioSessionRegistry.diagnostic();
@@ -143,9 +153,12 @@ public final class AirSIMInCallService extends InCallService {
         boolean shouldSilence = relayingAudio && ownsRemoteCall;
         String policyTransport = RemoteAudioSessionRegistry.streamPolicy();
         Call sole = callStates.size() == 1 ? callStates.keySet().iterator().next() : null;
+        String soleID = sole == null ? null : CallRepository.id(sole);
+        releaseScope.observe(soleID, callStates.size(), sole != null && sole.getState() == Call.STATE_ACTIVE
+                && RemoteAudioSessionRegistry.ownsVoWLAN(soleID));
         boolean terminal = sole != null && (sole.getState() == Call.STATE_DISCONNECTING
                 || sole.getState() == Call.STATE_DISCONNECTED);
-        boolean retaining = !isolateLocal && !outputOnly && outputTail.update(sole == null ? "" : CallRepository.id(sole),
+        boolean retaining = !vendor && !isolateLocal && !outputOnly && outputTail.update(sole == null ? "" : CallRepository.id(sole),
                 terminal, shouldSilence, policyTransport, System.nanoTime() / 1_000_000L);
         if (retaining) {
             shouldSilence = true;
@@ -196,6 +209,21 @@ public final class AirSIMInCallService extends InCallService {
         active.setAudioRoute(route);
     }
 
+    /** Main-thread settings change. Both operations enqueue work on the same serial bridge worker. */
+    static void volumePreferenceChanged(android.content.Context context) {
+        AirSIMInCallService active = instance;
+        String policy = AppConfig.callAudioVolumePolicy(context);
+        boolean answeredOnly = "minimum_with_mic_mute".equals(policy) || "vendor_rx".equals(policy);
+        if (active != null && answeredOnly) {
+            // An old dialing or teardown volume request cannot authorize a new microphone mute.
+            active.outputTail.clear();
+            active.updateLocalAudioPolicy();
+        }
+        ShizukuBridgeManager.get(context).refreshCallAudioVolumePolicy();
+        // On opt-out, install the ordinary policy before requesting e.g. ringing-tone reduction.
+        if (active != null && !answeredOnly) active.updateLocalAudioPolicy();
+    }
+
     public static void refreshAudioPolicy() {
         AirSIMInCallService active = instance;
         if (active != null) MAIN.post(active::updateLocalAudioPolicy);
@@ -206,12 +234,21 @@ public final class AirSIMInCallService extends InCallService {
         return details == null ? -1 : DefaultCallAccount.slotIndex(this, details.getAccountHandle());
     }
 
-    private void emit(String callId, String direction, String state, String number, int slotIndex) {
-        emit(callId, direction, state, number, slotIndex, false);
+    private CompletableFuture<Boolean> releaseProbe(String id, String direction, Call.Details details,
+                                                     int slot, long observedAt) {
+        DisconnectCause cause = details == null ? null : details.getDisconnectCause();
+        boolean remote = cause != null && (cause.getCode() == DisconnectCause.REMOTE
+                || cause.getCode() == DisconnectCause.ERROR);
+        Integer confirmedSlot = releaseScope.take(id, direction, remote, slot);
+        if (confirmedSlot == null || !RuntimeMode.isStandalone(this)) return null;
+        boolean explicit = CarrierReleaseEvidence.explicit(cause.getReason())
+                || CarrierReleaseEvidence.explicit(cause.getDescription());
+        return CarrierReleaseEvidence.probe(explicit, confirmedSlot, details.getConnectTimeMillis(), observedAt,
+                android.os.Build.HARDWARE, () -> ShizukuBridgeManager.recentBearerRelease(confirmedSlot, observedAt));
     }
 
     private void emit(String callId, String direction, String state, String number, int slotIndex,
-                      boolean missed) {
+                      boolean missed, CompletableFuture<Boolean> probe) {
         com.airsim.phonecontrol.voble.VoBLEGatewayService.publishCallState(
                 this, callId, direction, state, number);
         String eventId = Long.toString(System.currentTimeMillis()) + "-" + events.incrementAndGet();
@@ -219,7 +256,9 @@ public final class AirSIMInCallService extends InCallService {
                 slotIndex, missed);
         network.execute(() -> {
             try {
-                new AgentClient(this).sendEvent(json);
+                boolean resourceUnavailable = CarrierReleaseEvidence.confirmed(probe);
+                if (resourceUnavailable) CallDiagnostics.bearerReleased(this, callId);
+                new AgentClient(this).sendEvent(json, resourceUnavailable);
                 BridgeLog.info("call_event_sent state=" + state + " call_id=" + DebugRedactor.safeIdentifier(callId));
             } catch (Exception error) {
                 BridgeLog.error("call_event_failed state=" + state, error);
@@ -247,7 +286,10 @@ public final class AirSIMInCallService extends InCallService {
             localAudio.update(false);
         }
         if (instance == this) instance = null;
-        network.shutdownNow();
+        // Telecom may unbind immediately after onCallRemoved. Drain the terminal
+        // event even when the bounded evidence check is still in progress.
+        if (RuntimeMode.isStandalone(this)) network.shutdown();
+        else network.shutdownNow();
         super.onDestroy();
     }
 }
