@@ -120,20 +120,6 @@ func protocolDo(h http.Handler, method, path, body string) (int, string) {
 	return w.Code, w.Body.String()
 }
 
-// gap records a proven difference from what iOS needs. It is an expected
-// failure until the gateway changes; PROTOCOL_STRICT=1 turns it into a failure.
-func gap(t *testing.T, id string, met bool, detail string) {
-	t.Helper()
-	switch {
-	case met:
-		t.Logf("RESOLVED %s: remove this gap from PROTOCOL_COMPATIBILITY.md", id)
-	case os.Getenv("PROTOCOL_STRICT") == "1":
-		t.Errorf("GAP %s: %s", id, detail)
-	default:
-		t.Logf("GAP %s: %s", id, detail)
-	}
-}
-
 func protocolFixture(t *testing.T) map[string]any {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join(os.Getenv("PROTOCOL_DIR"), "fixtures/ios-client.json"))
@@ -246,16 +232,19 @@ func TestProtocolSMSRefusalsAreExplained(t *testing.T) {
 	check(`,"sim_account":"0"`)
 }
 
-func TestProtocolGapRepeatedSMSReportedAsSent(t *testing.T) {
+// iOS never resends by itself, so a second request is a second user action and
+// must not be reported as sent. iOS shows the Chinese reason as it is.
+func TestProtocolRepeatedSMSIsRefusedWithAReason(t *testing.T) {
 	a, m := protocolAgent(t)
 	h := a.routes(testLogger())
 	body := `{"phone":"15550001111","message":"ok","sim_account":"0"}`
 	if code, out := protocolDo(h, "POST", "/api/sms/send", body); code != 200 {
 		t.Fatalf("%d %s", code, out)
 	}
-	code, _ := protocolDo(h, "POST", "/api/sms/send", body)
-	// iOS never resends by itself, so a second request is a second user action.
-	gap(t, "sms-repeat-dropped", m.sms == 2 || code != 200, fmt.Sprintf("second user send got HTTP %d sent:true, but only %d was submitted", code, m.sms))
+	code, out := protocolDo(h, "POST", "/api/sms/send", body)
+	if code < 400 || !strings.Contains(out, `"两分钟内已发送过相同内容，本次未发送"`) || strings.Contains(out, "sent") || m.sms != 1 {
+		t.Errorf("second user send got HTTP %d %s, %d submitted", code, out, m.sms)
+	}
 }
 
 // iOS SMSReplyLine.suggested matches number, then sub id, then a "SIM n" slot

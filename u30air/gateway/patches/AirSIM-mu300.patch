@@ -1093,7 +1093,7 @@ index 0357f2d..618482f 100644
  	switch {
  	case len(payload) < 126:
 diff --git a/module/module-agent/cloud_command.go b/module/module-agent/cloud_command.go
-index f3de002..1f2a47c 100644
+index f3de002..0c0cf0f 100644
 --- a/module/module-agent/cloud_command.go
 +++ b/module/module-agent/cloud_command.go
 @@ -34,6 +34,7 @@ type cloudDeviceCommand struct {
@@ -1134,7 +1134,7 @@ index f3de002..1f2a47c 100644
  		})
  	case "send_sms":
 -		segments, err := a.sendSMSMessage(command.Number, command.Message)
-+		segments, err := a.sendSMSMessageForSIM(command.Number, command.Message, command.SIMAccount)
++		segments, err := a.sendSMSMessageForSIM(command.Number, command.Message, command.SIMAccount, command.CommandID)
  		if err != nil {
  			result.Status, result.Error = "failed", err.Error()
  			break
@@ -4461,10 +4461,10 @@ index 0000000..1a8692a
 +}
 diff --git a/module/module-agent/mu300_compat_test.go b/module/module-agent/mu300_compat_test.go
 new file mode 100644
-index 0000000..febee60
+index 0000000..2bdf48a
 --- /dev/null
 +++ b/module/module-agent/mu300_compat_test.go
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,155 @@
 +package main
 +
 +import (
@@ -4521,10 +4521,11 @@ index 0000000..febee60
 +		a := smsFixture(t)
 +		calls := 0
 +		a.mu300SMS.runSend = func(context.Context, string) (string, error) { calls++; return receipt, nil }
-+		for i := 0; i < 2; i++ {
-+			if n, err := a.mu300SendSMS("15550000001", "fixture"); err != nil || n != 1 {
-+				t.Fatal(n, err)
-+			}
++		if n, err := a.mu300SendSMS("15550000001", "fixture", ""); err != nil || n != 1 {
++			t.Fatal(n, err)
++		}
++		if n, err := a.mu300SendSMS("15550000001", "fixture", ""); err == nil || n != 0 {
++			t.Fatal("repeat reported as sent", n, err)
 +		}
 +		if calls != 1 {
 +			t.Fatal("duplicate submission")
@@ -4542,7 +4543,7 @@ index 0000000..febee60
 +		return "sent (7)", errors.New("private failure")
 +	}
 +	for i := 0; i < 2; i++ {
-+		if _, err := a.mu300SendSMS("15550000001", "fixture"); err == nil || strings.Contains(err.Error(), "private failure") {
++		if _, err := a.mu300SendSMS("15550000001", "fixture", ""); err == nil || strings.Contains(err.Error(), "private failure") {
 +			t.Fatal("uncertain result exposed or retried")
 +		}
 +	}
@@ -7505,10 +7506,10 @@ index 0000000..0cdcb7a
 +}
 diff --git a/module/module-agent/mu300_sms.go b/module/module-agent/mu300_sms.go
 new file mode 100644
-index 0000000..1c2b0e7
+index 0000000..9aeb0ab
 --- /dev/null
 +++ b/module/module-agent/mu300_sms.go
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,520 @@
 +package main
 +
 +import (
@@ -7866,12 +7867,47 @@ index 0000000..1c2b0e7
 +}
 +
 +type mu300SMSSendState struct {
-+	Fingerprint string `json:"fingerprint"`
-+	Started     int64  `json:"started"`
-+	Sent        bool   `json:"sent"`
++	Fingerprint string              `json:"fingerprint"`
++	Started     int64               `json:"started"`
++	Sent        bool                `json:"sent"`
++	Operations  []mu300SMSOperation `json:"operations,omitempty"` // oldest first
 +}
 +
-+func (a *agent) mu300SendSMS(phone, text string) (int, error) {
++// mu300SMSOperation remembers which cloud command was handed to the modem.
++type mu300SMSOperation struct {
++	ID   string `json:"id"`
++	Sent bool   `json:"sent"`
++}
++
++const mu300SMSOperationLimit = 16
++
++var errMU300SMSUnconfirmed = errors.New("SMS submission not confirmed; check recipient before retrying; no automatic resend")
++
++// replay returns the original result of a command already handed to the modem.
++// The Relay redelivers a command until it has the result, also after an Agent
++// restart. That is the same operation, not a second request by the user.
++func (b *mu300SMSBackend) replay(operation string) (int, error, bool) {
++	var state mu300SMSSendState
++	if b == nil || operation == "" {
++		return 0, nil, false
++	}
++	// An unreadable state is refused by mu300SendSMS before anything is sent.
++	if data, err := readMU300PrivateFile(filepath.Join(b.state, "send.json"), 4096); err != nil || json.Unmarshal(data, &state) != nil {
++		return 0, nil, false
++	}
++	for _, old := range state.Operations {
++		if old.ID == operation && old.Sent {
++			return 1, nil, true
++		} else if old.ID == operation {
++			return 0, errMU300SMSUnconfirmed, true
++		}
++	}
++	return 0, nil, false
++}
++
++// operation is the cloud command ID. It is empty for a LAN request: iOS sends
++// no ID there and never resends, so each request is a new action by the user.
++func (a *agent) mu300SendSMS(phone, text, operation string) (int, error) {
 +	if !mu300SMSPhone.MatchString(phone) || !utf8.ValidString(text) || strings.TrimSpace(text) == "" || utf8.RuneCountInString(text) > 70 {
 +		return 0, errors.New("MU300 SMS requires a valid number and 1-70 characters")
 +	}
@@ -7905,12 +7941,17 @@ index 0000000..1c2b0e7
 +		}
 +		if state.Started-old.Started < 120 && (!old.Sent || old.Fingerprint == state.Fingerprint) {
 +			if old.Sent {
-+				return 1, nil
++				return 0, errors.New("两分钟内已发送过相同内容，本次未发送") // iOS shows Chinese text as is
 +			}
 +			return 0, errors.New("previous SMS outcome unknown; check recipient before retrying after two minutes")
 +		}
++		state.Operations = old.Operations
 +	} else if !errors.Is(err, os.ErrNotExist) {
 +		return 0, errors.New("SMS submission state unavailable")
++	}
++	if operation != "" {
++		state.Operations = append(state.Operations, mu300SMSOperation{ID: operation})
++		state.Operations = state.Operations[max(0, len(state.Operations)-mu300SMSOperationLimit):]
 +	}
 +	// A restart or disconnected HTTP client must not cause an implicit retry.
 +	if err := b.save("send.json", state); err != nil {
@@ -7920,9 +7961,12 @@ index 0000000..1c2b0e7
 +	defer cancel()
 +	out, err := b.runSend(ctx, phone+"\n"+text)
 +	if err != nil || !mu300SMSReceipt(out) {
-+		return 0, errors.New("SMS submission not confirmed; check recipient before retrying; no automatic resend")
++		return 0, errMU300SMSUnconfirmed
 +	}
 +	state.Sent = true
++	if operation != "" {
++		state.Operations[len(state.Operations)-1].Sent = true
++	}
 +	if err := b.save("send.json", state); err != nil {
 +		return 0, errors.New("SMS accepted by modem but receipt not saved; do not resend")
 +	}
@@ -7942,7 +7986,7 @@ index 0000000..1c2b0e7
 +		writeError(w, http.StatusBadRequest, "MU300 has one SIM; the selected SIM account is not supported")
 +		return
 +	}
-+	n, err := a.sendSMSMessageForSIM(body.Phone, body.Message, body.SIMAccount)
++	n, err := a.sendSMSMessageForSIM(body.Phone, body.Message, body.SIMAccount, "")
 +	if err != nil {
 +		writeError(w, http.StatusBadGateway, err.Error())
 +		return
@@ -7957,7 +8001,13 @@ index 0000000..1c2b0e7
 +
 +// The MU300 native daemon exposes exactly one slot, with legacy handle "0".
 +// No Android subscription ID or human-readable label is an alias for that handle.
-+func (a *agent) sendSMSMessageForSIM(phone, message, account string) (int, error) {
++func (a *agent) sendSMSMessageForSIM(phone, message, account, operation string) (int, error) {
++	if n, err, known := a.mu300SMS.replay(operation); known {
++		return n, err
++	}
++	if account == "" && a.profile.Name == "mu300-openwrt" {
++		return a.mu300SendSMS(strings.TrimSpace(phone), message, operation)
++	}
 +	if account == "" {
 +		return a.sendSMSMessage(phone, message)
 +	}
@@ -7978,7 +8028,7 @@ index 0000000..1c2b0e7
 +	if err != nil {
 +		return 0, err
 +	}
-+	return a.mu300SendSMS(strings.TrimSpace(phone), message)
++	return a.mu300SendSMS(strings.TrimSpace(phone), message, operation)
 +}
 diff --git a/module/module-agent/mu300_sms_account_test.go b/module/module-agent/mu300_sms_account_test.go
 new file mode 100644
@@ -8557,6 +8607,94 @@ index 0000000..6169f8f
 +	a.mu300RefreshSMS()
 +	if a.smsError != "" || a.mu300SMS.source != "native" {
 +		t.Fatal("native pool no longer authoritative")
++	}
++}
+diff --git a/module/module-agent/mu300_sms_repeat_test.go b/module/module-agent/mu300_sms_repeat_test.go
+new file mode 100644
+index 0000000..ad8ba5e
+--- /dev/null
++++ b/module/module-agent/mu300_sms_repeat_test.go
+@@ -0,0 +1,82 @@
++package main
++
++import (
++	"context"
++	"fmt"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++const repeatRefused = "两分钟内已发送过相同内容，本次未发送"
++
++func repeatFixture(t *testing.T, state string, submits *int) *agent {
++	a := smsFixture(t)
++	if state != "" {
++		a.mu300SMS.state = state // as after an Agent restart: no results in memory
++	}
++	a.mu300SMS.runSend = func(context.Context, string) (string, error) {
++		*submits++
++		return "sent (reference 1)", nil
++	}
++	return a
++}
++
++func repeatCommand(n int, text, account string) cloudDeviceCommand {
++	return cloudDeviceCommand{CommandID: fmt.Sprintf("891eae43-89f7-4baa-a21e-e15beecb%04d", n), Type: "send_sms",
++		Number: "15550000001", Message: text, SIMAccount: account, ExpiresAt: time.Now().Add(time.Minute).UTC().Format(time.RFC3339Nano)}
++}
++
++// The Relay redelivers a command until its result arrives. The same command
++// keeps its first result; a new command with the same text is a new request.
++func TestMU300CloudSMSRedeliveryKeepsItsResult(t *testing.T) {
++	for _, account := range []string{"", "0"} {
++		submits := 0
++		a := repeatFixture(t, "", &submits)
++		if r := a.executeCloudCommand(repeatCommand(1, "fixture", account)); r.Status != "completed" {
++			t.Fatalf("first send: %+v", r)
++		}
++		if r := a.executeCloudCommand(repeatCommand(2, "fixture", account)); r.Status != "failed" || r.Error != repeatRefused || r.Result != nil {
++			t.Fatalf("second request: %+v", r)
++		}
++		if r := a.executeCloudCommand(repeatCommand(3, "other", account)); r.Status != "completed" || submits != 2 {
++			t.Fatalf("other text: %+v", r)
++		}
++		restarted := repeatFixture(t, a.mu300SMS.state, &submits)
++		// A call now would refuse a new SMS, but this one is already out.
++		restarted.callControlCommand = func(string, time.Duration) (string, error) {
++			return `+CLCC: 1,1,4,0,0,"15550000002",129` + "\nOK", nil
++		}
++		for _, command := range []cloudDeviceCommand{repeatCommand(1, "fixture", account), repeatCommand(3, "other", account)} {
++			if r := restarted.executeCloudCommand(command); r.Status != "completed" || r.Result["sent"] != true || submits != 2 {
++				t.Fatalf("redelivered after a restart: %+v, %d submitted", r, submits)
++			}
++		}
++	}
++}
++
++func TestMU300CloudSMSRedeliveryNeverResendsUnconfirmed(t *testing.T) {
++	submits := 0
++	a := repeatFixture(t, "", &submits)
++	a.mu300SMS.runSend = func(context.Context, string) (string, error) { submits++; return "", nil }
++	first := a.executeCloudCommand(repeatCommand(1, "fixture", "0"))
++	again := repeatFixture(t, a.mu300SMS.state, &submits).executeCloudCommand(repeatCommand(1, "fixture", "0"))
++	if first.Status != "failed" || again.Status != "failed" || first.Error != again.Error || submits != 1 {
++		t.Fatalf("first %+v, redelivered %+v, %d submitted", first, again, submits)
++	}
++}
++
++func TestMU300CloudSMSOperationHistoryIsBounded(t *testing.T) {
++	submits := 0
++	a := repeatFixture(t, "", &submits)
++	for i := range 3 * mu300SMSOperationLimit {
++		if r := a.executeCloudCommand(repeatCommand(i, fmt.Sprint("fixture ", i), "0")); r.Status != "completed" {
++			t.Fatalf("send %d: %+v", i, r)
++		}
++	}
++	info, err := os.Stat(filepath.Join(a.mu300SMS.state, "send.json"))
++	if err != nil || info.Size() > 2048 { // the reader refuses more than 4096 bytes
++		t.Fatalf("state %v %v", info, err)
 +	}
 +}
 diff --git a/module/module-agent/mu300_sms_sender.go b/module/module-agent/mu300_sms_sender.go
@@ -9197,7 +9335,7 @@ index 0000000..8270138
 +}
 diff --git a/module/module-agent/mu300_sms_test.go b/module/module-agent/mu300_sms_test.go
 new file mode 100644
-index 0000000..34a1c08
+index 0000000..55e1013
 --- /dev/null
 +++ b/module/module-agent/mu300_sms_test.go
 @@ -0,0 +1,324 @@
@@ -9387,8 +9525,8 @@ index 0000000..34a1c08
 +	if n, err := a.sendSMSMessage("+15550000001", "fixture"); err != nil || n != 1 {
 +		t.Fatalf("send %d %v", n, err)
 +	}
-+	if n, err := a.sendSMSMessage("+15550000001", "fixture"); err != nil || n != 1 || submits != 1 {
-+		t.Fatal("duplicate SMS submitted")
++	if n, err := a.sendSMSMessage("+15550000001", "fixture"); err == nil || err.Error() != "两分钟内已发送过相同内容，本次未发送" || n != 0 || submits != 1 {
++		t.Fatalf("duplicate SMS submitted or reported as sent: %d %v", n, err)
 +	}
 +}
 +
@@ -11322,7 +11460,7 @@ index ed8cb50..5974005 100644
  		return runtimeProfile{
  			Name:           "android-avf",
 diff --git a/module/module-agent/sms.go b/module/module-agent/sms.go
-index 2f0b57c..30507ea 100644
+index 2f0b57c..ff36f70 100644
 --- a/module/module-agent/sms.go
 +++ b/module/module-agent/sms.go
 @@ -16,6 +16,8 @@ import (
@@ -11414,7 +11552,7 @@ index 2f0b57c..30507ea 100644
  
  func (a *agent) sendSMSMessage(rawPhone, message string) (int, error) {
 +	if a.profile.Name == "mu300-openwrt" {
-+		return a.mu300SendSMS(strings.TrimSpace(rawPhone), message)
++		return a.mu300SendSMS(strings.TrimSpace(rawPhone), message, "")
 +	}
  	phone := normalizeDialNumber(rawPhone)
  	if phone == "" || len(phone) > 82 || strings.TrimSpace(message) == "" || len([]rune(message)) > 2000 {
@@ -12758,7 +12896,7 @@ index 0000000..bf3cd58
 +}
 diff --git a/module/module-agent/mu300_sms_receipt_lifecycle_test.go b/module/module-agent/mu300_sms_receipt_lifecycle_test.go
 new file mode 100644
-index 0000000..0dbac33
+index 0000000..96b7a69
 --- /dev/null
 +++ b/module/module-agent/mu300_sms_receipt_lifecycle_test.go
 @@ -0,0 +1,113 @@
@@ -12799,8 +12937,8 @@ index 0000000..0dbac33
 +	restarted := smsFixture(t)
 +	restarted.mu300SMS.state = a.mu300SMS.state
 +	restarted.mu300SMS.runSend = a.mu300SMS.runSend
-+	if n, err := restarted.sendSMSMessage("15550000001", "outgoing fixture"); err != nil || n != 1 || submits != 1 {
-+		t.Fatal("restart resubmitted confirmed SMS", n, err, submits)
++	if n, err := restarted.sendSMSMessage("15550000001", "outgoing fixture"); err == nil || !strings.Contains(err.Error(), "本次未发送") || n != 0 || submits != 1 {
++		t.Fatal("restart resubmitted confirmed SMS or reported it as sent", n, err, submits)
 +	}
 +	after, err := os.ReadFile(path)
 +	if err != nil || string(after) != string(before) {

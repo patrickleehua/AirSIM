@@ -177,6 +177,13 @@ func live(_ ports: [UInt16]) async {
         try require(try await api.messages().isEmpty, "acknowledged SMS returned")
         let sent = try await api.sendSMS(to: "15550001111", message: "fixture reply", simAccount: slots.first?.id)
         try require(sent.sent, "\(sent)")
+        do {
+            _ = try await api.sendSMS(to: "15550001111", message: "fixture reply", simAccount: slots.first?.id)
+            throw Failure(text: "the repeated SMS was reported as sent")
+        } catch let APIError.http(_, detail) {
+            let shown = SMSSubmissionFeedback.make(detail: detail ?? "", recipient: "15550001111", startedAt: Date(), now: Date())
+            try require(shown.kind == .failed && shown.message.contains("两分钟内已发送过相同内容，本次未发送"), "iOS shows: \(shown.message)")
+        }
     }
 
     func wait(_ state: String) async throws -> CallStatus {
