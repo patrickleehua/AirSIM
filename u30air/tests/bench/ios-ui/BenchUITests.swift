@@ -77,6 +77,9 @@ final class BenchUITests: XCTestCase {
     private func tab(_ title: String) {
         allowAlerts()
         let button = app.tabBars.buttons[title].firstMatch
+        // Since v0.9.13 the settings have a tab bar of their own.
+        let home = app.tabBars.buttons["首页"].firstMatch
+        if !button.exists, home.exists, home.isHittable { home.tap(); _ = button.waitForExistence(timeout: 5) }
         if button.exists, button.isHittable { button.tap() }
     }
 

@@ -102,7 +102,7 @@ u30air/tests/bench/run.sh --auto 1200     # 20 分钟
 
 ## 已知问题
 
-- **旧版 App 可能在拨出时卡死。** “自动”模式通过 CallKit 拨号时，App 会在后台线程修改界面状态，与主线程冲突时会死锁。模拟器中出现过，iPhone 上是否出现未知。本分支的 `iOS/` 已修复，**上游 v0.9.12 和 v0.9.13 的 IPA、TestFlight 都还有这个问题**。使用这些版本时，请选择 VoWLAN 模式，它不经过这段代码。检查脚本是 `u30air/tests/bench/ios-ui/callkit-main-thread.sh`。
+- **旧版 App 可能在拨出时卡死。** “自动”模式通过 CallKit 拨号时，App 会在后台线程修改界面状态，与主线程冲突时会死锁。模拟器中出现过，iPhone 上是否出现未知。本分支的 `iOS/` 已修复，**上游 v0.9.12 和 v0.9.13 的 IPA、TestFlight 都还有这个问题**。使用这些版本时，请选择 VoWLAN 模式，它不经过这段代码。修复后的 App 在模拟器中不再卡死，但模拟器会立即结束系统通话，所以“自动”模式能否正常拨出仍须在 iPhone 上确认。检查脚本是 `u30air/tests/bench/ios-ui/callkit-main-thread.sh`。
 
 ## 结果能说明什么
 

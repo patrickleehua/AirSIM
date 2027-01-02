@@ -4,13 +4,14 @@
 # BENCH_IFACE names a local interface with a private address, such as a virtual
 # machine bridge. Not en0: the app pins that subnet to Wi-Fi, and a Mac reaches
 # its own Wi-Fi address over loopback, so calls fail there. 127.0.0.1 is refused.
-# BENCH_CALLKIT=1 keeps the default mode, which shows the CallKit deadlock.
+# BENCH_CALLKIT=1 keeps the default mode. The simulator ends every CallKit call at
+# once, so dialling fails there; the app must stay usable afterwards.
 # BENCH_MIC=1 allows the microphone. The app then opens this computer's default
 # input, which can block for good; without it, audio is reported as not judged.
 # Use a simulator created for this: the app is installed there. Needs xcodegen.
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-[ $# -eq 3 ] || { sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2; }
+[ $# -eq 3 ] || { sed -n '2,11s/^# \{0,1\}//p' "$0"; exit 2; }
 DEVICE=$1 APP=$2
 mkdir -p "$3"; OUT=$(CDPATH= cd -- "$3" && pwd)
 CONTROL=${BENCH_CONTROL:-8590}
