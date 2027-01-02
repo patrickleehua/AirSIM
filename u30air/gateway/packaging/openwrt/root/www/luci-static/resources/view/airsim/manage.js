@@ -46,8 +46,9 @@ function relayDescription(s) {
  if (r.management_blocked) return '管理策略阻止云端连接，请检查设置';
  if (r.cloud_enabled === false) return '配对配置未启用云端 · 请在客户端启用并重新配对';
  if (r.last_error) return 'Relay 最近请求异常 · 不代表局域网通话不可用';
- if (r.command_connected) return '云端命令通道已连接 · 通话音频仍需实际验证';
- return r.configured ? 'Relay 已配置 · 尚未确认实时命令通道连接' : '尚未配置云端配对资料';
+ var name = r.relay_mode === 'private_v1' ? '自建 Relay（扫码配置）' : 'Relay';
+ if (r.command_connected) return (name === 'Relay' ? '' : name + ' · ') + '云端命令通道已连接 · 通话音频仍需实际验证';
+ return r.configured ? name + ' 已配置 · 尚未确认实时命令通道连接' : '尚未配置云端配对资料';
 }
 
 return baseclass.extend({
@@ -210,7 +211,7 @@ return baseclass.extend({
      E('h3',{},'管理设置'),
      E('label',{'for':'as-setting-mode','class':'as-field-label'},'连接模式'),fields.mode,
      E('p',{'class':'as-caption'},'局域网模式禁用 Relay 注册、心跳和云端命令；云端模式保留局域网通路，但仍须有效的客户端云端配对。'),
-     input('relay_url','Relay HTTPS 地址','url','留空跟随客户端配对地址。更换地址不会转移旧凭据；需在客户端配置相同地址并重新配对。'),
+     input('relay_url','Relay HTTPS 地址','url','留空跟随客户端配对地址，扫码配置自建 Relay 时必须留空。更换地址不会转移旧凭据；需在客户端配置相同地址并重新配对。'),
      input('tunnel_interface','Tailscale 接口（可选）','text','留空关闭；通常为 tailscale0。先连接 Tailscale，两端允许配对、控制和 PCM 端口。保存后启动服务生效。'),
      input('interface','可信 LAN 接口','text','通常为 br-lan。仅绑定该接口的私有 IPv4；不修改路由、防火墙或设备网络。'),
      E('div',{'class':'as-port-fields'},[input('pair_port','配对端口','number'),input('control_port','控制端口','number'),input('pcm_port','PCM 端口','number')]),
