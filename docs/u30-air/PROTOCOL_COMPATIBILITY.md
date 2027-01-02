@@ -2,7 +2,7 @@
 
 日期：2027-01-02。本文只有源码审阅和本机模拟结果，**没有任何真机结果**。
 
-结论：当前 iOS App 无需改动，即可在局域网内与导入的 R31+develop 网关（`8481a32`）配对、控制通话、传输双向 PCM 并收发短信。手动 IP 配对可以直接用于 PoC。开始前必须先校准 U30 Air 的时钟。T02 发现的六处差异（G1 至 G6）都已在网关修复，不需要改 iOS。2027-01-02 用上游 v0.9.13 的 iOS 源码复测，结论相同；网关只多拒绝一个新接口 `push/private`（扫码同步自建 Relay）。
+结论：当前 iOS App 无需改动，即可在局域网内与导入的 R31+develop 网关（`8481a32`）配对、控制通话、传输双向 PCM 并收发短信。手动 IP 配对可以直接用于 PoC。开始前必须先校准 U30 Air 的时钟。T02 发现的六处差异（G1 至 G6）都已在网关修复，不需要改 iOS。2027-01-02 合并上游 v0.9.13 后复测，结论相同，新增的自建 Relay 扫码配置和短信加密也已支持。
 
 ## 对照对象与证据等级
 
@@ -26,7 +26,7 @@
 | 配对回执 | 兼容（模拟） | `AIRSIM-PAIR-ACK1`：`GW:internal/pairing/acknowledgement.go:13` 与 `iOS:E2EPairing.swift:108`。`AIRSIM-DIRECT1`：`main.go:618` 与 `SamsungPairingClient.swift:38` | 本地模式和云端模式的注册都能完成 |
 | 两端时钟 | **兼容但有限制**（模拟） | 见 G1 | 前置条件。LuCI 会拒绝在时钟不准时打开配对窗口 |
 | 请求鉴权 | 兼容（模拟） | 规范串为 `METHOD\nPATH?QUERY\nSHA256(body)\nTS\nNONCE`，HMAC-SHA256，base64url：`GW:internal/gateway/gateway.go:127-164` 与 `iOS:VoWLANAuth.swift:57`。四个 `X-AirSIM-VoWLAN-*` 头：`gateway.go:200-206` 与 `VoWLANController.swift:1514` | 时间窗 ±30 秒，nonce 保留约 61 秒。请求体上限 32 KiB |
-| 路由白名单 | 兼容但有限制（模拟） | `gateway.go:165-182`。iOS 会用到而网关拒绝的共六个：`debug`、`debug/clear`、`feedback`、`calls/audio/record`、`push/mode`、`sms/clear-module` | 不影响局域网通话和短信。缺少 iOS 端诊断快照。推送登记有额外限制，见 Relay 一节 |
+| 路由白名单 | 兼容但有限制（模拟） | `gateway.go` 的 `allowed`。iOS 会用到而网关拒绝的共四个：`debug`、`debug/clear`、`calls/audio/record`、`sms/clear-module` | 不影响通话和短信。调试日志可能含号码，因此不开放；反馈快照只含固定词、数字和时间 |
 | 健康与能力字段 | 兼容（模拟） | `gateway.go:221-235` 与 `VoWLANController.swift:146-173`。签名证明 `AIRSIM-HEALTH1`。拨号要求 `canonical_call_ids=true`：`iOS:AppModel.swift:454` | Agent 停止时网关仍返回 `ok:true`，但 `canonical_call_ids=false`。App 会显示在线却无法拨号，应先查 Agent |
 | 状态与事件 | 兼容（模拟） | 长轮询 `/api/events`、`/api/calls/events`：`AG:calls.go:535,593` 与 `iOS:AirSIMAPI.swift:119,134`。Go 纳秒时间可被 iOS 解码 | 长轮询名额见 G2。局域网没有推送，App 未运行时收不到来电 |
 | 通话身份 | 兼容（模拟） | `id` 与 `android_id` 同为 `mu300-<uuid>`：`AG:mu300_calls.go:74`。iOS 以 `android_id ?? id` 为键：`iOS:LocalDeviceDirectory.swift:518`。`call_uuid`、`generation` 只用于推送来电映射：`AG:mu300_resolve.go:17` | 局域网来电由 iOS 本地生成 CallKit UUID |
@@ -38,11 +38,11 @@
 | PCM 关闭与重连 | 兼容但有限制（源码） | 通话结束后约两秒内网关关闭音频，旧连接不会接到下一通电话（模拟）。任一方向结束即整体关闭，没有半关闭：`gateway.go:451-455`。iOS 也不发半关闭。10 秒无上行则断开：`GW:internal/audio/session.go:198` | iOS 每次握手最多等 8 秒（`AudioSessionController.swift:1217`），网关最多给 DSP 18 秒（`gateway.go:432`）。DSP 启动若稳定超过 8 秒将一直连不上，T05 须实测 |
 | 接通前音频 | 未验证 | 授权和 `AIRSIMEM1` 两端一致（源码），模拟只到 `202` 等待状态。`GW:internal/gateway/early_media.go:135,153` 与 `AudioSessionController.swift:123` | 不是 PoC 前提。失败时 iOS 继续播放本地等待音 |
 | 短信收取与确认 | 兼容（模拟） | `/api/sms`、`/api/sms/ack`：`AG:mu300_sms.go:306` 与 `AppModel.swift:4344-4365` | 依赖固件提供 `/etc/mu300/sms-pool` 或 `/etc/e5-sms`，须在设备上确认 |
-| 短信发送与选卡 | **兼容但有限制**（模拟） | 卡账户固定为 `"0"`：`AG:mu300_sms.go:430`。1 至 70 个字符，不支持表情，不拆分长短信：`AG:mu300_sms.go:364-369` | 可用，重复内容见 G6。长短信会被明确拒绝 |
+| 短信发送与选卡 | 兼容但有限制（模拟） | 卡账户固定为 `"0"`。单条上限为 160 个 GSM-7 字符或 70 个 UTF-16 单元，超出时按 3GPP TS 23.040 分段，最多 10 段：`AG:mu300_sms_text.go`、`AG:mu300_sms_long.go`。表情符号仅在设备的 `sms-pdu.awk` 支持时发送 | 可用，重复内容见 G6。分段是否被运营商接受、对方是否合并显示，须真机确认 |
 | 靠近配对（`fe6312e`/`34c049b`） | 不支持，可降级（源码） | 需要 BLE 广播、`/pair/v1/nearby/*` 和 `near` 能力：`SamsungPairingClient.swift:811-857`。网关均未提供 | 用六位码配对即可，无需实现 |
 | 按线路归档短信（`34c049b`） | 兼容但有限制（模拟） | 见 G4 | 可以直接回复。没有号码的短信，回复会归入另一个会话 |
-| 短信端到端加密 | 不支持，可降级（源码） | 网关不声明 `e2e_sms`，iOS 便不发送密钥：`SamsungPairingClient.swift:535` | 只涉及云端短信 |
-| 通话记录的卡槽与接通时间 | 兼容但有限制（源码） | `AG:calls.go:16-27` 没有 `slot_index`、`connected_at`，iOS 视为可选：`APIModels.swift:83-91` | 显示“SIM 未记录”，不影响通话 |
+| 短信端到端加密 | 兼容（模拟） | 配对时声明 `e2e_sms`，密钥随加密配对包到达并与注册一起保存：`AG:mu300_e2e_sms.go`。已用上游的参考向量和真实 iOS 解密代码核对 | 只涉及云端短信。旧版 App 或 Relay 不支持时仍为明文 |
+| 通话记录的卡槽与接通时间 | 兼容（模拟） | `connected_at` 只在看到通话由响铃或拨号变为接通时记录，精度为轮询间隔。`slot_index` 取自设备的 `/run/mu300/sim-slot`，未知时省略：`AG:mu300_calls.go` | 卡槽未知时显示“SIM 未记录” |
 | 错误码 | 兼容但有限制（模拟） | `{"error":...}`：`AG:main.go:792` 与 `AirSIMAPI.swift:546`。网关自身错误为纯文本，iOS 只显示状态码。配对 410 表示过期，401 表示拒绝 | 见 G3、G5 |
 | 版本协商 | 兼容（模拟） | 只有协议号 `1` 和能力字段，不比较 App 版本号。可选接口返回 404 时 iOS 降级：`AirSIMAPI.swift:47-54` | R31 缺少的新能力不会导致解码失败 |
 
@@ -111,6 +111,14 @@ G1 至 G6 已实现并通过模拟测试。真机效果尚未验证。
 | 云端 PCM | 双向数据正确，每帧 320 字节。未核对听感 |
 | Relay 重启 | 命令记录保留，Agent 自动重连，排队的短信只发一次 |
 
+### 扫码自建 Relay（v0.9.13，已支持）
+
+- App 经 `POST /api/push/private` 下发配置。HTTP 签名不隐藏内容，因此请求和回执另用配对密钥派生的两把 AES-GCM 密钥加密：`GW:internal/gateway/private_relay.go`。已用上游向量和真实 iOS 代码核对。
+- Agent 先从自己的网络向新服务器确认，再切换；切换前保留原注册，供 App 恢复。短信密钥与注册一次写入，不会出现只有其一的状态：`AG:mu300_private_relay.go`。
+- 只接受已在云端模式配对的那台手机。局域网模式、通话中、LuCI 指定了其他地址时拒绝。
+- 自建 Relay 只收到它认可的字段，不含短信密钥、配对标识或推送 token。没有短信密钥时停止上传短信，不会改发明文。
+- 已用真实的 v0.9.13 服务端源码模拟：邀请、心跳、来电、双向 PCM、对方先挂断、拨号、加密短信、断网后补传，以及唤醒请求中没有可读内容。真实 Apple 推送和官方唤醒服务未测。
+
 ### 局域网推送登记（已开放，有限制）
 
 - 原因：云端模式下 iOS 每约 30 秒重试一次 `push/register`（`iOS:VoIPPushController.swift:1319-1346`），网关原来拒绝，因此新的推送 token 写不进 Agent。
@@ -127,8 +135,8 @@ G1 至 G6 已实现并通过模拟测试。真机效果尚未验证。
 ### 仍有的限制
 
 - 锁屏或 App 不在前台时的来电只能依赖 Relay 和 APNs，局域网路径不提供。
-- 云端短信只带 `sim_slot`，不带号码。标签能与 SIM 列表匹配，但回复归入另一个会话的限制仍在。
-- iOS 关闭“云端通知”时调用的 `push/mode` 仍被拒绝，网关会继续推送，直到在 LuCI 改为局域网模式。
+- 未加密的云端短信只带 `sim_slot`，不带号码；加密短信两者都带。标签能与 SIM 列表匹配，但回复归入另一个会话的限制仍在。
+- iOS 的“云端通知”开关经 `push/mode` 生效，只限配对云端的那台手机，并且当时要能通过局域网连到网关。旧版本升级后尚未重新配对时，网关不知道是哪台手机，会拒绝。
 - Watch 直连 v2 不在本次测试内。
 
 ## 测试
@@ -146,9 +154,8 @@ G1 至 G6 已实现并通过模拟测试。真机效果尚未验证。
 
 2027-01-02 的结果：
 
-- 协议测试（macOS）：全部通过。换用本次修复前的 Agent 时，G6 和推送登记的断言失败；G2 至 G5 的断言此前已用更早的 Agent 验证会失败。
-- 云端模拟（macOS，含竞态检查）：10 个步骤全部通过，没有发往其他主机的请求。
-- `u30air/scripts/test.sh agent plugin`（固定版本容器）：Agent 744 项、网关 292 项，普通和竞态模式均通过，各有 1 项跳过。
+- 协议测试（macOS）和云端模拟（macOS、Linux）：全部通过，没有发往其他主机的请求。修复前的 Agent 会让 G2 至 G6 和推送登记的断言失败。
+- 各组测试的数量见 `u30air/scripts/test.sh` 的输出，结果汇总在 [TEST_REPORT.md](TEST_REPORT.md)。
 
 ## 仍须真机确认
 

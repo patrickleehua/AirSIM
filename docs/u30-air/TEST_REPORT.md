@@ -6,7 +6,7 @@
 
 ## 1. 已有的模拟证据
 
-CI（`.github/workflows/u30air.yml`）运行 `test.sh`、设备检查脚本、`build.sh --verify`，以及协议对接、云端路径和约一分钟的测试台；后三项为新加，尚未在 GitHub 上运行过。仍需手动执行：上游 iOS v0.9.13 对照、20 分钟测试台、iOS 模拟器。
+CI（`.github/workflows/u30air.yml`）运行 `test.sh`、设备检查脚本、`build.sh --verify`，以及协议对接、云端路径和约一分钟的测试台；后三项为新加，尚未在 GitHub 上运行过。仍需手动执行：20 分钟测试台、iOS 模拟器、长短信的 OpenWrt 部分。
 
 | 项目 | 结果 | 状态 | 复现 |
 |---|---|---|---|
@@ -14,7 +14,8 @@ CI（`.github/workflows/u30air.yml`）运行 `test.sh`、设备检查脚本、`b
 | ARM64 构建可复现 | 两次全新构建哈希一致 | `simulated` | `u30air/scripts/build.sh --verify` |
 | iOS 协议对接 | 真实 iOS 协议源码经本机回环连接网关：配对、鉴权、来去电、DTMF、短信、双向 PCM 通过。基带和 DSP 为模拟 | `simulated` | `u30air/tests/protocol/run.sh` |
 | 云端路径 | 真实 Relay 源码与 Agent 经本机 HTTPS/WSS 连接：注册、心跳、来电推送、接听、挂断、拨号、短信、云端 PCM 数据、重放、错误凭据、Relay 重启、过期通话通过。APNs、iPhone、基带和 DSP 为模拟 | `simulated` | `u30air/tests/relay/run.sh` |
-| 上游 iOS v0.9.13 | 用它的协议源码和 Relay 源码重跑上面两项：配对、通话、双向 PCM、短信和云端路径兼容。新增的自建 Relay 扫码同步接口不支持 | `simulated` | 手动执行，2027-01-02 |
+| 扫码自建 Relay | 真实 v0.9.13 服务端源码：邀请、配对、来电、双向 PCM 数据、对方先挂断、拨号、加密短信、断网后补传通过，唤醒请求和日志中没有可读的号码与短信。真实 iOS 代码完成加密配置、解密短信和恢复旧配置 | `simulated` | `u30air/tests/relay/run.sh`、`u30air/tests/protocol/run.sh` |
+| 长短信 | 分段 PDU 由路由器自己的解码脚本还原；真实 `mu300-at` 与 `mu300-atd` 在 OpenWrt 容器中配合模拟基带，段内没有其他命令插入，某段被拒后停止 | `simulated` | 设置 `MU300_LINUX_SRC` 后运行 `u30air/tests/protocol/run.sh` |
 | Mac 测试台 | 真实网关与 Agent、模拟基带和声音：双向通话、断线、Agent 重启、重叠音频、AT 错误和短信，无残留通话或音频。另有一次 20 分钟、180 个场景的运行，资源没有增长（早于“音频随通话结束”的修复，之后只重跑了约一分钟的版本） | `simulated` | `u30air/tests/bench/run.sh --auto` |
 | iOS 模拟器 | 未修改的 App 连接测试台：配对、在线、拨出、来电显示、挂断、短信收发通过。声音和接听后的保持无法判断 | `simulated` | 见 [IOS_TESTING.md](IOS_TESTING.md) |
 | 设备检查脚本 | 35 个用例通过，确认不写入、不输出个人标识 | `simulated` | `u30air/tests/hardware/run.sh` |
@@ -77,6 +78,7 @@ A5 时另外测量：从接通到听到声音的时间。iOS 每次音频握手�
 | 通话 | 拒接、未接、占线、对方先挂、立即重拨、DTMF | `not-tested` |
 | 通话 | 静音后取消静音，对方重新听到声音 | `not-tested` |
 | 短信 | 收、发各一条；回复时自动选中收信线路；重启后不重复 | `not-tested` |
+| 短信 | 发一条含表情的短信、一条约 100 个汉字的长短信（按 2 条计费）；对方收到一条完整内容。长短信发送中呼入一次，确认仍能接听 | `not-tested` |
 | 配对 | 过期码被拒；删除配对后旧设备无法访问；重启后配对保留 | `not-tested` |
 | 连接 | iPhone 断开 Wi-Fi 再连回；两台 iPhone 同时在线 | `not-tested` |
 | iOS | 前台、锁屏、后台、强制退出分别记录。局域网模式没有推送，后三种预期不响铃 | `not-tested` |
@@ -84,4 +86,4 @@ A5 时另外测量：从接通到听到声音的时间。iOS 每次音频握手�
 | 生命周期 | 重复安装、升级、安装失败、卸载；卸载后原厂语音服务恢复 | `not-tested` |
 | 安全 | 未配对设备、错误身份和重放请求被拒 | `not-tested` |
 | 稳定性 | 24 至 72 小时运行，无崩溃、无残留通话，记录内存与温度 | `not-tested` |
-| 远程 | 自有 Relay 与 APNs 后台来电，在局域网通过后按 [REMOTE_SETUP.md](REMOTE_SETUP.md) 进行 | `not-tested` |
+| 远程 | 自建 Relay 的前台来电、双向声音和短信；对方先挂断时手机停止响铃。再测锁屏来电。在局域网通过后按 [REMOTE_SETUP.md](REMOTE_SETUP.md) 进行 | `not-tested` |
