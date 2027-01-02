@@ -328,7 +328,7 @@ func (d *daemon) servePCM(ctx context.Context) (func(), error) {
 				return
 			}
 			sessions.Add(1)
-			go func() { defer sessions.Done(); d.bridge.Handle(ctx, c) }()
+			go func() { defer sessions.Done(); d.handlePCM(ctx, c) }()
 		}
 	}()
 	return func() { listener.Close(); <-acceptedDone; sessions.Wait() }, nil

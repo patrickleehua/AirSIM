@@ -5,7 +5,7 @@
 #   run.sh --lan [en0]     interactive, reachable by an iPhone on the same LAN
 #   run.sh --auto [60]     automated calls and faults for about that many seconds
 # --control PORT also accepts the interactive commands on a loopback HTTP port.
-# BENCH_STRICT=1 makes --auto fail on known gaps. Needs Go; works on macOS and Linux.
+# Needs Go; works on macOS and Linux.
 set -eu
 BENCH=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$BENCH/../../.." && pwd)

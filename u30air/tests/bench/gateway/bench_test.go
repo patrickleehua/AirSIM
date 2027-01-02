@@ -184,7 +184,7 @@ func startBench(root, host, ifname string, fixedPorts bool) (b *bench, err error
 				return
 			}
 			sessions.Add(1)
-			go func() { defer sessions.Done(); b.d.bridge.Handle(ctx, c) }()
+			go func() { defer sessions.Done(); b.d.handlePCM(ctx, c) }()
 		}
 	}()
 	b.closers = append(b.closers, func() { bridge.Close(); b.d.gateway.Shutdown(); sessions.Wait() })

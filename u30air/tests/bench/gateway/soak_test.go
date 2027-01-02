@@ -48,18 +48,6 @@ func (p *benchPhone) check(ok bool, format string, args ...any) bool {
 	return ok
 }
 
-// known reports a proven gap that production code has not closed yet.
-func (p *benchPhone) known(id string, closed bool, detail string) {
-	switch {
-	case closed:
-		p.t.Logf("RESOLVED %s: remove this known gap", id)
-	case os.Getenv("BENCH_STRICT") == "1":
-		p.t.Errorf("GAP %s: %s", id, detail)
-	default:
-		p.t.Logf("GAP %s: %s", id, detail)
-	}
-}
-
 func (p *benchPhone) signature(method, path string, body []byte) (stamp, nonce, signature string) {
 	raw := make([]byte, 16)
 	rand.Read(raw)
@@ -650,8 +638,8 @@ func TestBenchAuto(t *testing.T) {
 	p.orphan()
 }
 
-// orphan: nothing in the gateway ends PCM when its call ends. A client that
-// keeps the connection open is then connected to the next call as well.
+// orphan: a phone that keeps its PCM connection open after the call must not be
+// connected to the next caller.
 func (p *benchPhone) orphan() {
 	p.outgoing()
 	c := p.reconnect()
@@ -677,6 +665,6 @@ func (p *benchPhone) orphan() {
 	p.wait("incoming", 4*time.Second)
 	before := p.b.d.bridge.TX.Load()
 	time.Sleep(500 * time.Millisecond)
-	p.known("pcm-outlives-call", p.b.d.bridge.TX.Load() == before,
+	p.check(p.b.d.bridge.TX.Load() == before,
 		"a PCM session stayed open after its call ended and was still streaming when the next call rang")
 }
