@@ -2,7 +2,7 @@
 
 日期：2027-01-02。本文只有源码审阅和本机模拟结果，**没有任何真机结果**。
 
-结论：当前 iOS App 无需改动，即可在局域网内与导入的 R31+develop 网关（`8481a32`）配对、控制通话、传输双向 PCM 并收发短信。手动 IP 配对可以直接用于 PoC。开始前必须先校准 U30 Air 的时钟。T02 发现的六处差异中，G1 至 G5 已在网关修复，G6 待项目负责人决定，都不需要改 iOS。
+结论：当前 iOS App 无需改动，即可在局域网内与导入的 R31+develop 网关（`8481a32`）配对、控制通话、传输双向 PCM 并收发短信。手动 IP 配对可以直接用于 PoC。开始前必须先校准 U30 Air 的时钟。T02 发现的六处差异（G1 至 G6）都已在网关修复，不需要改 iOS。
 
 ## 对照对象与证据等级
 
@@ -26,7 +26,7 @@
 | 配对回执 | 兼容（模拟） | `AIRSIM-PAIR-ACK1`：`GW:internal/pairing/acknowledgement.go:13` 与 `iOS:E2EPairing.swift:108`。`AIRSIM-DIRECT1`：`main.go:618` 与 `SamsungPairingClient.swift:38` | 本地模式和云端模式的注册都能完成 |
 | 两端时钟 | **兼容但有限制**（模拟） | 见 G1 | 前置条件。LuCI 会拒绝在时钟不准时打开配对窗口 |
 | 请求鉴权 | 兼容（模拟） | 规范串为 `METHOD\nPATH?QUERY\nSHA256(body)\nTS\nNONCE`，HMAC-SHA256，base64url：`GW:internal/gateway/gateway.go:127-164` 与 `iOS:VoWLANAuth.swift:57`。四个 `X-AirSIM-VoWLAN-*` 头：`gateway.go:200-206` 与 `VoWLANController.swift:1514` | 时间窗 ±30 秒，nonce 保留约 61 秒。请求体上限 32 KiB |
-| 路由白名单 | 兼容但有限制（模拟） | `gateway.go:165-182`。iOS 会用到而网关拒绝的共七个：`debug`、`debug/clear`、`feedback`、`calls/audio/record`、`push/register`、`push/mode`、`sms/clear-module` | 不影响局域网通话和短信。缺少 iOS 端诊断快照，推送刷新见 Relay 一节 |
+| 路由白名单 | 兼容但有限制（模拟） | `gateway.go:165-182`。iOS 会用到而网关拒绝的共六个：`debug`、`debug/clear`、`feedback`、`calls/audio/record`、`push/mode`、`sms/clear-module` | 不影响局域网通话和短信。缺少 iOS 端诊断快照。推送登记有额外限制，见 Relay 一节 |
 | 健康与能力字段 | 兼容（模拟） | `gateway.go:221-235` 与 `VoWLANController.swift:146-173`。签名证明 `AIRSIM-HEALTH1`。拨号要求 `canonical_call_ids=true`：`iOS:AppModel.swift:454` | Agent 停止时网关仍返回 `ok:true`，但 `canonical_call_ids=false`。App 会显示在线却无法拨号，应先查 Agent |
 | 状态与事件 | 兼容（模拟） | 长轮询 `/api/events`、`/api/calls/events`：`AG:calls.go:535,593` 与 `iOS:AirSIMAPI.swift:119,134`。Go 纳秒时间可被 iOS 解码 | 长轮询名额见 G2。局域网没有推送，App 未运行时收不到来电 |
 | 通话身份 | 兼容（模拟） | `id` 与 `android_id` 同为 `mu300-<uuid>`：`AG:mu300_calls.go:74`。iOS 以 `android_id ?? id` 为键：`iOS:LocalDeviceDirectory.swift:518`。`call_uuid`、`generation` 只用于推送来电映射：`AG:mu300_resolve.go:17` | 局域网来电由 iOS 本地生成 CallKit UUID |
@@ -48,7 +48,7 @@
 
 ## 差异与网关修复
 
-G1 至 G5 已实现并通过模拟测试，G6 未改动。真机效果尚未验证。
+G1 至 G6 已实现并通过模拟测试。真机效果尚未验证。
 
 ### G1 时钟偏差导致无法配对（已防护，仍是前置条件）
 
@@ -81,11 +81,12 @@ G1 至 G5 已实现并通过模拟测试，G6 未改动。真机效果尚未验�
 - 原因：iOS 按原文识别错误（`SMSConversationPresentation.swift:317-326`），未识别的英文一律提示“发送未确认，请核实收件方”，而此时短信并未发出。
 - 修复：通话中的拒绝改用 iOS 已识别的原文。SIM 未就绪或正在切换的两条错误改为中文，iOS 会原样显示，拨号被拒时也使用这两条。
 
-### G6 两分钟内重复的短信被当作已发送（待决定）
+### G6 两分钟内重复的短信被当作已发送（已修复）
 
-- 现象：向同一号码再次发送相同内容时，Agent 返回 `sent:true` 但不提交（`AG:mu300_sms.go:395-398`）。iOS 不会自动重发短信，所以第二次请求来自用户操作。
-- 这是网关有意的防重发设计，已有三项测试固定该行为，是否更改由项目负责人决定。
-- 建议：保留不重发，但返回中文错误“两分钟内已发送过相同内容，本次未发送”。
+- 原因：向同一号码再次发送相同内容时，Agent 原来返回 `sent:true` 但不提交。iOS 不会自动重发短信，所以第二次请求来自用户操作，App 却显示已发送。
+- 修复：仍不重发，但返回错误“两分钟内已发送过相同内容，本次未发送”。局域网和云端一致，iOS 原样显示，并在前面加“短信发送未完成”。
+- 同一操作的重试不受影响：局域网短信没有操作 ID，iOS 也不会自行重试。云端命令有 ID，Relay 在收到结果前会重复投递；Agent 保存最近 16 个命令 ID 及结果，重启后仍返回第一次的结果，不会再次提交。
+- 限制：从 Watch 回复时，iOS 把所有错误都显示为“未确认”，看不到这条说明。
 
 ## 固定基线之后的四个 Agent 提交
 
@@ -100,31 +101,54 @@ G1 至 G5 已实现并通过模拟测试，G6 未改动。真机效果尚未验�
 
 ## 云端 Relay（局域网之后，T08）
 
-仅审阅源码，未连接任何 Relay。
+已用真实 Relay 源码和真实 Agent 在本机模拟，未连接任何真实 Relay 或 APNs。部署步骤、测试顺序和限制见 [REMOTE_SETUP.md](REMOTE_SETUP.md)。
 
-- 心跳声明 `command_routing_version:1`、设备身份、SIM 列表和电量，字段与当前 Worker 一致（`AG:push.go:758`，`push-relay-worker/src/index.mjs:1625`）。拨号和短信支持 `sim_account`。
-- 锁屏或 App 被结束后的来电只能依赖 Relay 和 APNs，局域网路径不提供。
-- 网关拒绝局域网的 `push/register`。云端模式下 iOS 会约每 30 秒重试一次（`iOS:VoIPPushController.swift:1319-1346`），Push token 更新也无法经局域网写入 Agent。T08 应开放该接口，并复用配对时的字段清理（`GW:cmd/airsim-mu300d/main.go:638`）。
-- 云端短信只带 `sim_slot`，不带号码。标签现在能与 SIM 列表匹配，但回复归入另一个会话的限制仍在。
+| 项目 | 结论（模拟） |
+|---|---|
+| 注册与心跳 | 兼容。心跳声明 `command_routing_version:1`、设备身份、SIM 列表和电量：`AG:push.go` 与 `push-relay-worker/src/index.mjs` |
+| 来电推送 | 兼容。主题、环境、签名、通话 ID、单次密钥和媒体地址正确 |
+| 云端接听、拒接、挂断、DTMF、拨号、短信 | 兼容。重放不会重复执行，过期命令不会补执行 |
+| 云端 PCM | 双向数据正确，每帧 320 字节。未核对听感 |
+| Relay 重启 | 命令记录保留，Agent 自动重连，排队的短信只发一次 |
+
+### 局域网推送登记（已开放，有限制）
+
+- 原因：云端模式下 iOS 每约 30 秒重试一次 `push/register`（`iOS:VoIPPushController.swift:1319-1346`），网关原来拒绝，因此新的推送 token 写不进 Agent。
+- 修复：开放该接口，签名、防重放、32 KiB 上限与其他接口相同，字段清理与配对使用同一函数（`GW:internal/gateway/push_register.go`）。
+- Agent 只接受已在云端模式配对的同一台手机、同一密钥和同一 Relay，否则返回 409 且不改动已保存的内容（`AG:mu300_push_refresh.go`）。局域网模式、关闭云端或更换 Relay 都不能经此接口完成，须重新配对。
+- `push/status` 新增 `local_mode`。网关处于局域网模式或没有云端配对时为 `true`，iOS 便不再重试。
+- 限制：网关只保存一台手机的推送登记。第二台手机会收到 409，并继续约每 30 秒重试一次。
+
+### 云端通话命令可能操作另一通电话（已修复）
+
+- 现象：第一位来电者挂断后，第二位刚好打入。此时 iPhone 迟到的“挂断”会挂掉第二通电话，接听和 DTMF 有同样的问题。另外，经媒体通道挂断拨出的电话总是失败，要靠另一条命令通道才能挂断。
+- 修复：所有云端通话命令都绑定到对应的基带通话，通话已结束时拒绝执行（`AG:mu300_cloud_target.go`）。云端挂断因此与局域网一样使用 `AT+CHUP`，不再先发 `ATH`。
+
+### 仍有的限制
+
+- 锁屏或 App 不在前台时的来电只能依赖 Relay 和 APNs，局域网路径不提供。
+- 云端短信只带 `sim_slot`，不带号码。标签能与 SIM 列表匹配，但回复归入另一个会话的限制仍在。
+- iOS 关闭“云端通知”时调用的 `push/mode` 仍被拒绝，网关会继续推送，直到在 LuCI 改为局域网模式。
 - Watch 直连 v2 不在本次测试内。
 
 ## 测试
 
 ```sh
-./u30air/tests/protocol/run.sh                    # 已知差异只报告，其余必须通过
-PROTOCOL_STRICT=1 ./u30air/tests/protocol/run.sh  # 已知差异也算失败
-./u30air/tests/protocol/run.sh --update           # iOS 协议有意变化后更新夹具
+./u30air/tests/protocol/run.sh           # 全部必须通过，已没有“已知差异”
+./u30air/tests/protocol/run.sh --update  # iOS 协议有意变化后更新夹具
+./u30air/tests/relay/run.sh              # 云端路径，见 REMOTE_SETUP.md
 ```
 
 - `fixtures/ios-client.json` 由 iOS 源码生成，密钥、号码和内容均为虚构。在 macOS 上，每次运行都会核对夹具是否仍与 iOS 源码一致。没有 `swiftc` 时只运行 Go 夹具测试。
 - 网关测试通过 Go overlay 加载，不向 `iOS/`、`module/` 或 `u30air/gateway/` 写文件。
-- 试验修复时，将 `PROTOCOL_AGENT_TREE` 指向已打补丁的 Agent 目录。
+- 试验修复时，将 `PROTOCOL_AGENT_TREE`（云端模拟为 `RELAY_SIM_AGENT_TREE`）指向已打补丁的 Agent 目录。
 - Watch、接通前音频和主叫号码已有各自的测试向量，这里没有重复。
 
 2027-01-02 的结果：
 
-- 协议测试（macOS）：普通模式连续三次通过，只报告 G6。严格模式按预期失败，失败项只有 G6。换用修复前的 Agent 时，G2 至 G5 的断言全部失败。
-- `u30air/scripts/test.sh agent plugin node`（固定版本容器）：Agent 704 项、网关 290 项，普通和竞态模式均通过，各有 1 项跳过。Node 89 项通过。
+- 协议测试（macOS）：全部通过。换用本次修复前的 Agent 时，G6 和推送登记的断言失败；G2 至 G5 的断言此前已用更早的 Agent 验证会失败。
+- 云端模拟（macOS，含竞态检查）：10 个步骤全部通过，没有发往其他主机的请求。
+- `u30air/scripts/test.sh agent plugin`（固定版本容器）：Agent 744 项、网关 292 项，普通和竞态模式均通过，各有 1 项跳过。
 
 ## 仍须真机确认
 

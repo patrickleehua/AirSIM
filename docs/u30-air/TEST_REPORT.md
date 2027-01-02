@@ -11,11 +11,10 @@
 | 网关与 Agent 测试，含竞态检查 | 全部通过，各有 1 项因缺离线材料跳过 | `simulated` | `u30air/scripts/test.sh` |
 | ARM64 构建可复现 | 两次全新构建哈希一致 | `simulated` | `u30air/scripts/build.sh --verify` |
 | iOS 协议对接 | 真实 iOS 协议源码经本机回环连接网关：配对、鉴权、来去电、DTMF、短信、双向 PCM 通过。基带和 DSP 为模拟 | `simulated` | `u30air/tests/protocol/run.sh` |
+| 云端路径 | 真实 Relay 源码与 Agent 经本机 HTTPS/WSS 连接：注册、心跳、来电推送、接听、挂断、拨号、短信、云端 PCM 数据、重放、错误凭据、Relay 重启、过期通话通过。APNs、iPhone、基带和 DSP 为模拟 | `simulated` | `u30air/tests/relay/run.sh` |
 | 设备检查脚本 | 21 个用例通过，确认不写入、不输出个人标识 | `simulated` | `u30air/tests/hardware/run.sh` |
 | 安装生命周期 | 真实 apk 与 procd、模拟硬件，5 个场景：完整安装到卸载、安装失败、用户改过文件、中途断电、6.18。自有清单以外的文件与网络、防火墙、Nikki 配置无变化 | `simulated` | `u30air/scripts/test.sh lifecycle` |
 | 5.4 音频驱动与内核 | 978 处符号校验值与 mu300-linux v2026.12.21.1 一致 | `simulated` | 见 [COMPATIBILITY.md](COMPATIBILITY.md) |
-
-已知缺口：两分钟内重复发送相同短信时，网关返回“已发送”但不会提交，等待维护者决定。
 
 ## 2. 真机验收
 
@@ -68,4 +67,4 @@ A5 时另外测量：从接通到听到声音的时间。iOS 每次音频握手�
 | 生命周期 | 重复安装、升级、安装失败、卸载；卸载后原厂语音服务恢复 | `not-tested` |
 | 安全 | 未配对设备、错误身份和重放请求被拒 | `not-tested` |
 | 稳定性 | 24 至 72 小时运行，无崩溃、无残留通话，记录内存与温度 | `not-tested` |
-| 远程 | 自有 Relay 与 APNs 后台来电，在局域网通过后进行 | `not-tested` |
+| 远程 | 自有 Relay 与 APNs 后台来电，在局域网通过后按 [REMOTE_SETUP.md](REMOTE_SETUP.md) 进行 | `not-tested` |
