@@ -89,7 +89,7 @@ case "$1" in
  start) exit "${START_FAIL:-0}";;
 esac
 ''', True)
-        (self.root/'run').mkdir()
+        (self.root/'run').mkdir(exist_ok=True)
         self.write('/proc/asound/cards','sprdphone-sc2730')
         self.write('/proc/asound/pcm','FE_ST_VOICE_PCM_P\nFE_ST_DUMP\n')
         text=(ROOT/'packaging/openwrt/prepare-618').read_text().replace(

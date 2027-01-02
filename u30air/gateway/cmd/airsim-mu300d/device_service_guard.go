@@ -44,6 +44,8 @@ func prepareDeviceService(data string) error {
 	}
 	defer lock.Close()
 	a := deviceAdmin{root: "/", data: data, run: commandDevice}
-	_, e = a.call(90, "/usr/lib/airsim/prepare")
+	// A busy modem channel may take two minutes to answer and the DSP another 90 s.
+	// Killing the start half-way would count as an attempt that did not survive.
+	_, e = a.call(300, "/usr/lib/airsim/prepare")
 	return e
 }

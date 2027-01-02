@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# Keeps call audio from resetting the router at every boot; see dsp-guard.
+# S09 is before the early memory reservation (S10). K10 runs before umount.
+START=09
+STOP=10
+USE_PROCD=1
+boot() {
+	/usr/lib/airsim/dsp-guard boot
+	start "$@"
+}
+start_service() {
+	/usr/lib/airsim/dsp-guard pending || return 0
+	procd_open_instance settle
+	procd_set_param command /usr/lib/airsim/dsp-guard settle
+	procd_close_instance
+}
+# Only at a clean shutdown or reboot, never at a plain stop.
+shutdown() {
+	/usr/lib/airsim/dsp-guard shutdown
+	stop
+}

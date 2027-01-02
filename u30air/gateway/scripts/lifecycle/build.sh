@@ -33,12 +33,16 @@ cp $P/openwrt-audio/stage-device.sh $P/openwrt-audio/prepare $P/openwrt-audio/ai
 adapt integration/*
 cat > bin/mu300-audio-dsp <<'DSP'
 #!/bin/sh
+# hang: the router resets in this step; the host then kills the container.
+hang() { [ ! -e "/fixture/$1-reset" ] || { touch "/fixture/$1-hangs"; sync; exec sleep 1000000; }; }
+echo "$1 $(cat /fixture/boot_id)" >> /fixture/dsp.log
 case "$1" in
- reserve) mkdir -p /fixture/module/audio_reserve/parameters
+ reserve) hang reserve; mkdir -p /fixture/module/audio_reserve/parameters
   echo 0 > /fixture/module/audio_reserve/parameters/missing
   echo '0xaf700000,0x300000;0xafa00000,0x600000' > /fixture/module/audio_reserve/parameters/ranges ;;
  drivers) echo /usr/lib/airsim/audio618/modules/6.18.67 ;;
- start) mkdir -p /fixture/asound; echo sprdphone > /fixture/asound/cards
+ start) hang start; [ ! -e /fixture/start-fails ] || exit 1
+  mkdir -p /fixture/asound; echo sprdphone > /fixture/asound/cards
   printf 'FE_ST_VOICE_PCM_P\nFE_ST_DUMP\n' > /fixture/asound/pcm ;;
 esac
 DSP
@@ -81,7 +85,20 @@ mkdir -p /tmp/status
 audio='"no_audio":false,"audio_available":true'
 [ ! -e /mnt/mu300-disk/extra/airsim/data/no-audio ] || audio='"no_audio":true,"audio_available":false'
 printf '{"version":"%s",'"$audio"',"agent":{"reachable":true},"audio":{"active":false},"call_active":false}' "$(cat /usr/lib/airsim/VERSION)" > /tmp/status/status
-exec uhttpd -f -p 127.0.0.1:7581 -h /tmp/status
+# Calls of a test: /fixture/calls.json; hanging up works unless /fixture/hangup-fails exists.
+if [ -e /fixture/calls.json ]; then
+ mkdir -p /tmp/status/call; cp /fixture/calls.json /tmp/status/status
+ cat > /tmp/status/call/action <<'CGI'
+#!/bin/sh
+body=$(cat); echo "$body" >> /fixture/call-actions
+printf 'Content-Type: application/json\r\n\r\n'
+if [ -e /fixture/hangup-fails ]; then echo '{"error":"unconfirmed","uncertain":true}'; exit 0; fi
+rm -f /fixture/clcc; sed -i 's/"calls":{.*$/"calls":{"available":true,"calls":[]}}/' /tmp/status/status
+echo '{"ok":true}'
+CGI
+ chmod 755 /tmp/status/call/action
+fi
+exec uhttpd -f -p 127.0.0.1:7581 -h /tmp/status -x /call
 BRIDGE
  for c in amixer aplay arecord; do printf '#!/bin/sh\nexit 0\n' > $L/bin/$c; done
  rm -rf /w/hooks; mkdir /w/hooks
@@ -90,6 +107,7 @@ BRIDGE
  adapt $(find $L /w/hooks -maxdepth 1 -type f) $S/etc/init.d/* $S/usr/libexec/rpcd/*
  sed -i -e "s#5af9b2dd888905b453b61273668736c24e1dd67b821d5fdb5a59c807a0134af3#$(sum /w/bundle.tgz)#" \
   -e "s#1b041a4eb3b641932fea25091003c8d69a1f85a7e0faa7f0c60d3e82af8acb9b#$(sum /w/618.tgz)#" $L/audio-setup
+ sed -i 's#^SETTLE=600$#SETTLE=$(cat /fixture/settle 2>/dev/null || echo 600)#' $L/dsp-guard; grep -q fixture/settle $L/dsp-guard
  sed -i "s#$(sum /src/contrib/airsim-mu300-6.18/manifest)#$(sum /w/618/manifest)#" $L/prepare-618
  sed -i "s#d64a3130ba4142c5e02efdb463cac0213f06f35cce4da8c32ba476876299f3d2#$(sum /w/bundle/integration/prepare)#" $L/audio-preflight /w/hooks/audio-preflight /w/hooks/pre-upgrade
  find $S -type d -exec chmod 755 {} +

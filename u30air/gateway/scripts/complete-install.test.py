@@ -29,7 +29,7 @@ class Setup(unittest.TestCase):
         self.write('/proc/sys/kernel/random/boot_id', 'boot-one\n')
         self.write('/usr/lib/airsim/audio-preflight', '#!/bin/sh\nexit "${PREFLIGHT_FAIL:-0}"\n', True)
         self.write('/usr/lib/airsim/VERSION', 'fixture-version\n')
-        for name in ('airsim', 'airsim-audio-setup'):
+        for name in ('airsim', 'airsim-audio-setup', 'airsim-boot-guard'):
             self.write('/etc/init.d/' + name,
                        '#!/bin/sh\necho "' + name + ' $*" >> "$EVENT_LOG"\n', True)
         self.write('/mock/wget', '''#!/bin/sh
@@ -43,6 +43,15 @@ case "$*" in
  *) [ "${SERVICE_READY:-1}" = 1 ] && echo true || echo false ;;
 esac
 ''', True)
+        # The guard is the real one; its record and lock live in the fixture.
+        (self.root / 'run').mkdir()
+        self.write('/proc/uptime', '100.00 1.00\n')
+        self.write('/mock/logger', '#!/bin/sh\n', True)
+        guard = self.redirect((ROOT / 'packaging/openwrt/root/usr/lib/airsim/dsp-guard').read_text())
+        guard = re.sub(r'^export PATH=.*$', 'export PATH="' + str(self.root / 'mock') + ':$PATH"', guard, flags=re.M)
+        self.write('/usr/lib/airsim/dsp-guard', guard, True)
+        self.write('/usr/lib/airsim/audio-restore', '#!/bin/sh\necho "restore $*" >> "$EVENT_LOG"\n', True)
+        self.attempt = self.root / 'mnt/mu300-disk/extra/.airsim-dsp-attempt'
         self.write('/mock/sleep', '#!/bin/sh\nexit 0\n', True)
         self.write('/mock/timeout', '#!/bin/sh\nshift\nexec "$@"\n', True)
         self.write('/mock/uci', '#!/bin/sh\necho "$ENABLED"\n', True)
@@ -237,8 +246,52 @@ fi
         self.assertNotIn('airsim ', (self.root / 'events').read_text())
         self.assertEqual(self.run_setup().returncode, 0)
         self.assertEqual(self.status(), 'reboot_required')
+        self.assertEqual(marker.read_text().strip(), 'until-audio-is-ready')
+        self.assertIn('airsim start\n', (self.root / 'events').read_text())
+        # A failed resume goes back to the mode, and does not try at every boot.
+        self.next_boot()
+        self.assertNotEqual(self.run_setup('--resume', PREPARE_FAIL='1').returncode, 0)
+        self.assertEqual((marker.read_text().strip(), self.status()), ('without-audio', 'failed'))
+        events = (self.root / 'events').read_text()
+        self.assertIn('restore --unfinished\n', events)
+        self.assertIn('airsim-audio-setup disable\n', events)
+        # The owner tries again; now it works and the mode ends.
+        self.assertEqual(self.run_setup().returncode, 0)
+        self.assertEqual(self.status(), 'ready')
         self.assertFalse(marker.exists())
-        self.assertIn('airsim stop\n', (self.root / 'events').read_text())
+
+    def test_attempt_is_recorded_before_the_dsp_and_blocks_the_next_boot(self):
+        self.assertEqual(self.run_setup().returncode, 0)
+        self.next_boot()
+        prepare = self.root / 'etc/airsim/prepare.local'
+        body = prepare.read_bytes()
+        # The start sees its own record, and the router dies there.
+        prepare.write_text('#!/bin/sh\ncp "%s" "%s/seen"\nkill -9 $PPID\n' % (self.attempt, self.root))
+        self.assertNotEqual(self.run_setup('--resume').returncode, 0)
+        self.assertEqual((self.root / 'seen').read_text(), 'starting boot-two 100\n')
+        prepare.write_bytes(body)
+        self.write('/events', '')
+        for boot in ('boot-two\n', 'boot-three\n'):
+            self.write('/proc/sys/kernel/random/boot_id', boot)
+            for mode in ('--resume', '--install'):
+                self.assertIn('did not survive', self.run_setup(mode).stderr)
+        self.assertNotIn('prepare\n', (self.root / 'events').read_text())
+        guard = str(self.root / 'usr/lib/airsim/dsp-guard')
+        self.assertEqual(subprocess.run(['sh', guard, 'clear'], env=self.env).returncode, 0)
+        self.assertEqual(self.run_setup('--install').returncode, 0)
+        self.assertEqual(self.status(), 'ready')
+        # It came back: the record stays until the router proved stable.
+        self.assertEqual(self.attempt.read_text(), 'returned boot-three 100\n')
+        self.write('/proc/uptime', '700.00 1.00\n')
+        self.assertEqual(subprocess.run(['sh', guard, 'settle'], env=self.env).returncode, 0)
+        self.assertFalse(self.attempt.exists())
+
+    def test_dsp_is_not_started_when_the_attempt_cannot_be_recorded(self):
+        self.assertEqual(self.run_setup().returncode, 0)
+        self.next_boot()
+        (self.root / 'mnt/mu300-disk/extra/.airsim-dsp-attempt.new').mkdir()
+        self.assertNotEqual(self.run_setup('--resume').returncode, 0)
+        self.assertNotIn('prepare\n', (self.root / 'events').read_text())
 
     def test_no_audio_service_start_touches_no_hardware(self):
         self.write('/mnt/mu300-disk/extra/airsim/data/no-audio', '')
@@ -271,6 +324,23 @@ fi
         result = self.run_setup('--resume')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.status(), 'ready')
+
+    def test_lock_emptied_by_a_power_cut_is_recoverable(self):
+        self.assertEqual(self.run_setup().returncode, 0)
+        lock = self.state / 'lock'
+        for files in ((), ('boot', 'pid'), ('pid',)):
+            lock.mkdir()
+            for name in files:
+                (lock / name).write_text('')
+            self.next_boot()
+            result = self.run_setup('--resume')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(lock.exists())
+        # An earlier version that really runs is not disturbed.
+        lock.mkdir()
+        (lock / 'boot').write_text('boot-two\n')
+        (lock / 'pid').write_text('%d\n' % os.getpid())
+        self.assertIn('already running', self.run_setup().stderr)
 
     def test_resume_requires_actual_service_readiness_when_enabled(self):
         self.assertEqual(self.run_setup().returncode, 0)

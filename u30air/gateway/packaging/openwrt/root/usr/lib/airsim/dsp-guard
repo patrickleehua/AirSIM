@@ -1,0 +1,95 @@
+#!/bin/sh
+# Every DSP start and every early memory reservation goes through this file.
+# Either can reset the router. At boot that would repeat until the platform gives
+# up and starts Android, so an attempt is recorded on disk, and synced, first.
+# The record goes away when the router has stayed up for ten minutes afterwards, or
+# at a clean shutdown; the platform treats its own risky CPU setting the same way
+# (mu300-cpu-voltage). Ten minutes, because a boot already counts as good to the
+# platform 30 s after init: a later reset would loop without ever reaching Android.
+# A record found at the next boot means that boot died: nothing is tried again
+# until the owner runs activate. A power cut in those ten minutes looks the same.
+#   boot      before S10: block after a dead boot, else record the reservation
+#   run CMD   start the DSP with CMD, at most one at a time
+#   blocked   exit 0 if an earlier attempt did not survive
+#   pending   exit 0 while this boot has not proved stable
+#   explain   say so again, once the system log is running
+#   clear     the owner asks for a new attempt
+#   settle    remove the record once the router is stable (run by procd)
+#   shutdown  remove it at a clean shutdown, unless a start never returned
+set -eu
+export PATH="/usr/lib/airsim/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin:/opt/mu300/busybox-bin"
+MARK=/mnt/mu300-disk/extra/.airsim-dsp-attempt
+RESERVE=/etc/rc.d/S10airsim-audio-reserve
+RETURN=/mnt/mu300-disk/extra/airsim/data/no-audio-return
+LOCK=/run/airsim-dsp.lock
+SETTLE=600
+say() { echo "AirSIM: $*" >&2; logger -t airsim "$*" || true; }
+boot_id() { cat /proc/sys/kernel/random/boot_id; }
+uptime_s() { cut -d. -f1 /proc/uptime; }
+# record: "PHASE BOOT UPTIME"; starting = not returned yet, returned = it came back
+mark() {
+ echo "$1 $(boot_id) $(uptime_s)" > "$MARK.new" && mv -f "$MARK.new" "$MARK" && sync
+}
+unmark() { rm -f "$MARK" "$RETURN"; sync; }
+read_mark() {
+ phase='' boot='' since=''
+ [ -e "$MARK" ] || [ -L "$MARK" ] || return 1
+ read -r phase boot since < "$MARK" || true
+ return 0
+}
+# A start of this boot that never returned is blocked too, unless it still runs.
+blocked() {
+ read_mark || return 1
+ [ "$boot" = "$(boot_id)" ] || return 0
+ [ "$phase" = starting ] && ! busy
+}
+busy() { ! (exec 9>"$LOCK" && flock -n 9) 2>/dev/null; }
+refuse() {
+ say "the last attempt to start call audio did not survive ($phase): the router restarted or the start was cut off. The DSP is not started again. To try again, run: /usr/lib/airsim/activate"
+}
+case ${1:-} in
+ boot)
+  if blocked; then
+   refuse
+   # init has already listed this link; once it is gone, nothing runs.
+   rm -f "$RESERVE"
+   state=/mnt/mu300-disk/extra/.airsim-complete-install
+   [ "$(uname -r)" != 6.18.67 ] || state=$state-6.18.67
+   if [ -d "$state" ] && [ ! -L "$state" ]; then echo failed > "$state/status.new"; mv -f "$state/status.new" "$state/status"; fi
+   sync
+  elif [ -L "$RESERVE" ]; then
+   mark reserve || { rm -f "$RESERVE"; say 'the attempt could not be recorded; no memory is reserved'; }
+  fi ;;
+ run)
+  shift
+  exec 9>"$LOCK"
+  flock -n 9 || { say 'another DSP start is still running'; exit 1; }
+  # Also after an upgrade from a version without this guard.
+  /etc/init.d/airsim-boot-guard enable 9>&-
+  # Already up in this boot: the command only checks and attaches.
+  if [ -e /run/airsim-dsp-prepared ] || [ -e /run/airsim-618-prepared ]; then "$@" 9>&-; exit; fi
+  if read_mark && { [ "$boot" != "$(boot_id)" ] || [ "$phase" = starting ]; }; then refuse; exit 1; fi
+  mark starting || { say 'the attempt could not be recorded; the DSP is not started'; exit 1; }
+  rc=0
+  "$@" 9>&- || rc=$?
+  mark returned || true
+  /etc/init.d/airsim-boot-guard start 9>&- || true
+  exit "$rc" ;;
+ blocked) blocked ;;
+ explain) ! blocked || refuse ;;
+ pending) read_mark ;;
+ clear)
+  ! busy || { say 'a DSP start is still running'; exit 1; }
+  rm -f "$MARK"; sync ;;
+ settle)
+  while read_mark && [ "$boot" = "$(boot_id)" ]; do
+   if [ "$phase" != starting ] && [ "$(($(uptime_s) - since))" -ge "$SETTLE" ]; then
+    # Not while a new start is being recorded.
+    (exec 9>"$LOCK"; flock -n 9 || exit 1; read_mark; [ "$phase" != starting ] || exit 1; unmark) && exit 0
+   fi
+   sleep 5
+  done ;;
+ shutdown)
+  if read_mark && [ "$boot" = "$(boot_id)" ] && [ "$phase" != starting ]; then rm -f "$MARK"; sync; fi ;;
+ *) echo 'Usage: dsp-guard boot|run CMD|blocked|clear|settle|shutdown' >&2; exit 2 ;;
+esac

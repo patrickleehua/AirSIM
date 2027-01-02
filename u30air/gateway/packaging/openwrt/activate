@@ -9,6 +9,16 @@ set -eu
 export PATH="/usr/lib/airsim/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin:/opt/mu300/busybox-bin"
 DATA=/mnt/mu300-disk/extra/airsim/data
 NO_AUDIO=$DATA/no-audio
+live=0
+# Ready audio stays installed; anything less is undone and the device's own voice
+# service runs again. activate can install it again.
+restore_voice() {
+ /usr/lib/airsim/audio-restore --unfinished || echo 'The device voice service or its files were not restored completely; see above.' >&2
+ if [ -d /mnt/mu300-disk/extra/airsim-audio ]; then
+  echo 'The installed call audio stays, so the device voice service stays off. Removing the package restores it.' >&2
+ fi
+ if [ -L /etc/rc.d/S10airsim-audio-reserve ]; then /etc/init.d/airsim-boot-guard enable; else /etc/init.d/airsim-boot-guard disable; fi
+}
 off() {
  for s in airsim-audio-setup airsim-update airsim-device-settings u30-power-policy airsim; do
   [ -x "/etc/init.d/$s" ] || continue
@@ -16,10 +26,12 @@ off() {
   rm -f /etc/rc.d/K?"$s" # rc.common only removes two-digit stop links.
   # Do not cut a live call during an upgrade; it just no longer starts at boot.
   if [ "$s" = airsim ] && wget -q -T 2 -O - http://127.0.0.1:7581/status 2>/dev/null |
-   jsonfilter -e '@.audio.active' -e '@.call_active' 2>/dev/null | grep -q true; then continue; fi
+   jsonfilter -e '@.audio.active' -e '@.call_active' 2>/dev/null | grep -q true; then live=1; continue; fi
   /etc/init.d/$s stop >/dev/null 2>&1 || true
  done
  /usr/lib/airsim/dashboard-setup --remove || true
+ if [ "$live" = 1 ]; then echo 'A call is active, so its audio and the device voice service are left alone.' >&2
+ else restore_voice; fi
  echo "AirSIM is installed but not active: $1. No AirSIM service starts at boot." >&2
  echo 'Fix the reason shown above, then run: /usr/lib/airsim/activate' >&2
  if [ "$mode" = normal ] && /usr/lib/airsim/audio-preflight --without-audio >/dev/null 2>&1; then
@@ -33,8 +45,8 @@ page_and_settings() {
  /etc/init.d/airsim-update enable
  /etc/init.d/airsim-update restart >/dev/null 2>&1
 }
-# Nothing here touches sound modules, the DSP, its tools or boot entries, the
-# device's voice service, or the charging policy.
+# Nothing here starts audio or touches the charging policy. What an unfinished
+# audio installation changed is undone, unless it only waits for the restart.
 without_audio() {
  if ! /usr/lib/airsim/audio-preflight --without-audio; then
   [ "$1" != start ] || { echo 'No-audio mode was not turned on; nothing was changed.' >&2; exit 1; }
@@ -48,8 +60,13 @@ without_audio() {
   echo without-audio > "$NO_AUDIO"
  fi
  umask 022
- # Our own boot step for an unfinished audio installation.
- /etc/init.d/airsim-audio-setup disable
+ if [ "$1" = keep ] && [ "$(cat "$NO_AUDIO")" = until-audio-is-ready ] && /etc/init.d/airsim-audio-setup enabled; then
+  echo 'Call audio is installed and waits for a restart.'
+ else
+  echo without-audio > "$NO_AUDIO"
+  /etc/init.d/airsim-audio-setup disable
+  restore_voice
+ fi
  page_and_settings
  if [ "$1" = start ]; then uci set airsim.main.enabled=1; uci commit airsim; fi
  /etc/init.d/airsim enable
@@ -68,14 +85,13 @@ case "${1:-}" in
 esac
 rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*
 if [ "$mode" != normal ]; then without_audio "$mode"; exit 0; fi
+# The owner asks: an attempt that did not survive may be repeated once.
+[ "${1:-}" = --package ] || /usr/lib/airsim/dsp-guard clear || off 'call audio is still starting'
 if [ -e "$NO_AUDIO" ]; then
  # Only audio-setup removes the file, after everything succeeded.
  if ! /usr/lib/airsim/audio-preflight || ! /usr/lib/airsim/audio-setup --install; then
   mode=keep
-  # Undo a partial installation and start the device's voice service again.
-  if [ ! -d /mnt/mu300-disk/extra/airsim-audio ] || [ -e /mnt/mu300-disk/extra/.airsim-complete-install/staging ]; then
-   /usr/lib/airsim/audio-restore || off 'the unfinished audio installation could not be undone'
-  fi
+  echo without-audio > "$NO_AUDIO"
   echo 'Call audio is not available for the reason shown above; no-audio mode stays on.' >&2
   without_audio keep
   exit 0

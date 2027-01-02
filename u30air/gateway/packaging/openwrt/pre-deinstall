@@ -1,9 +1,25 @@
 #!/bin/sh
 # Runs on removal only, not on upgrade. apk deletes the files even if this fails,
 # so report problems and always continue.
-if wget -q -T 2 -O - http://127.0.0.1:7581/status 2>/dev/null | jsonfilter -e '@.audio.active' 2>/dev/null | grep -q true; then
-	echo 'AirSIM call audio is active and ends now.' >&2
-fi
+# A call outlives the service and may cost money. End the calls AirSIM dialled or
+# carries the sound of, once each, through the running service, which checks the
+# result with the modem. Any other call is not ours to end.
+DATA=/mnt/mu300-disk/extra/airsim/data
+SERVICE=http://127.0.0.1:7581
+status() { wget -q -T 8 -O - $SERVICE/status 2>/dev/null; }
+live=$(status)
+audio=$(printf '%s' "$live" | jsonfilter -e '@.audio.active' 2>/dev/null)
+for id in $(printf '%s' "$live" | jsonfilter -e '@.calls.calls[*].id' 2>/dev/null); do
+ case "$id" in *[!A-Za-z0-9-]*) continue ;; esac
+ state=$(printf '%s' "$live" | jsonfilter -e "@.calls.calls[@.id='$id'].state" 2>/dev/null)
+ if grep -q "\"call_id\": *\"$id\"" $DATA/mu300-calls/operations.json 2>/dev/null || { [ "$audio" = true ] && [ "$state" = active ]; }; then
+  echo 'Ending the AirSIM call before removal.'
+  wget -q -T 40 --post-data="{\"action\":\"hangup\",\"call_id\":\"$id\"}" -O - $SERVICE/call/action 2>/dev/null |
+   jsonfilter -e '@.ok' 2>/dev/null | grep -q true || echo 'The hangup was not confirmed.' >&2
+ else
+  echo 'A call that was not started by AirSIM is in progress; it is not ended.' >&2
+ fi
+done
 if [ -x /etc/init.d/u30-power-policy ]; then
  policy=0
  if /etc/init.d/u30-power-policy enabled && grep -qx 'AUTO=1' /etc/airsim-power.conf 2>/dev/null; then policy=1; fi
@@ -18,12 +34,22 @@ fi
 if [ -x /usr/lib/airsim/dashboard-setup ]; then
  /usr/lib/airsim/dashboard-setup --remove
 fi
-for s in airsim airsim-update airsim-device-settings airsim-audio-setup u30-power-policy; do
+for s in airsim airsim-update airsim-device-settings airsim-audio-setup airsim-boot-guard u30-power-policy; do
  [ -x "/etc/init.d/$s" ] || continue
  /etc/init.d/$s stop >/dev/null 2>&1
  /etc/init.d/$s disable >/dev/null 2>&1
  rm -f /etc/rc.d/K?"$s" # rc.common only removes two-digit stop links.
 done
+# The modem has the last word, now that nothing of ours can change it.
+if [ -p /run/mu300-at/cmd ]; then
+ calls=$(mu300-at -t 3 AT+CLCC 2>/dev/null | tr -d '\r')
+ case "$calls" in
+  *+CLCC:*) echo 'A call is STILL CONNECTED and may cost money. To end every call, run: mu300-at AT+CHUP' >&2 ;;
+  *OK*) ;;
+  *) echo 'The modem did not answer, so a call may be STILL CONNECTED. To end every call, run: mu300-at AT+CHUP' >&2 ;;
+ esac
+ unset calls
+fi
 if [ -L /mnt/mu300-disk/extra/airsim/upstream-voice-startup ]; then
 	mv /mnt/mu300-disk/extra/airsim/upstream-voice-startup /etc/rc.d/S96mu300-voice
 	/etc/init.d/mu300-voice start
@@ -38,7 +64,7 @@ fi
 for state in /mnt/mu300-disk/extra/.airsim-complete-install /mnt/mu300-disk/extra/.airsim-complete-install-6.18.67; do
  [ -L "$state" ] || rm -rf "$state"
 done
-rm -f /mnt/mu300-disk/extra/airsim/data/no-audio # A new installation starts with the normal checks.
+rm -f $DATA/no-audio $DATA/no-audio-return /mnt/mu300-disk/extra/.airsim-dsp-attempt /run/airsim-*.lock # A new installation starts with the normal checks.
 rm -f /tmp/airsim-start.log /tmp/airsim-stop.log /tmp/airsim-audio-setup.log /tmp/airsim-audio-reserve.log
 for kept in /mnt/mu300-disk/extra/airsim /etc/airsim-power.conf /lib/firmware/agdsp.bin; do
  [ ! -e "$kept" ] || echo "Left on the device: $kept"

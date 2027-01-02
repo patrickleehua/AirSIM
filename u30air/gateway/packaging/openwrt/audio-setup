@@ -14,6 +14,10 @@ BUNDLE_SHA=5af9b2dd888905b453b61273668736c24e1dd67b821d5fdb5a59c807a0134af3
 FW=/lib/firmware/agdsp.bin
 FW_SHA=378ceea78dbf013e10625e71efd6fab487d727e371884ae8daf078da2828b937
 NO_AUDIO=/mnt/mu300-disk/extra/airsim/data/no-audio
+LOCK=/run/airsim-audio-setup.lock
+GUARD=/usr/lib/airsim/dsp-guard
+RESERVE=/etc/rc.d/S10airsim-audio-reserve
+from_no_audio=
 fail() { echo "AirSIM audio setup: $*" >&2; exit 1; }
 state() {
  printf '%s\n' "$1" > "$STATE/status.new"
@@ -39,8 +43,8 @@ case ${1:---status} in
    n=$((n + 1)); sleep 1
   done
   fail 'Installed service did not become ready; check AirSIM startup logs' ;;
- --install|--resume) mode=$1 ;;
- *) fail 'Usage: audio-setup --install [--firmware FILE] | --resume | --status' ;;
+ --install|--resume|--give-up) mode=$1 ;;
+ *) fail 'Usage: audio-setup --install [--firmware FILE] | --resume | --give-up | --status' ;;
 esac
 FW_SUPPLIED=
 case $# in
@@ -49,12 +53,45 @@ case $# in
     FW_SUPPLIED=$3 ;;
  *) fail 'Usage: audio-setup --install [--firmware FILE]' ;;
 esac
-# In no-audio mode nothing prepares audio at boot.
-if [ "$mode" = --resume ] && [ -e "$NO_AUDIO" ]; then exit 0; fi
+# One setup at a time. The kernel drops this lock with its process and a reboot
+# clears the file. Earlier versions kept a lock on disk, which could survive both.
+exec 8>"$LOCK"
+flock -n 8 || fail 'Setup is already running'
+if [ -e "$STATE/lock" ] || [ -L "$STATE/lock" ]; then
+ old_pid=$(cat "$STATE/lock/pid" 2>/dev/null || true)
+ if [ -n "$old_pid" ] && [ "$(cat "$STATE/lock/boot" 2>/dev/null)" = "$(cat /proc/sys/kernel/random/boot_id)" ] && kill -0 "$old_pid" 2>/dev/null; then
+  fail 'Setup of the earlier version is already running'
+ fi
+ rm -rf "$STATE/lock"
+fi
+# Back to what works without call audio: the device's own voice service and, if the
+# owner was using it, no-audio mode. Nothing is tried again at the next boot.
+give_up() {
+ "$GUARD" explain
+ [ ! -d "$STATE" ] || [ -L "$STATE" ] || state failed
+ /etc/init.d/airsim-audio-setup disable
+ if [ -e "$NO_AUDIO-return" ]; then /etc/init.d/airsim stop >/dev/null 2>&1 || true; mv -f "$NO_AUDIO-return" "$NO_AUDIO"; fi
+ /usr/lib/airsim/audio-restore --unfinished || echo 'The device voice service or its files were not restored completely; see above.' >&2
+ if [ -e "$NO_AUDIO" ]; then
+  echo without-audio > "$NO_AUDIO"
+  /etc/init.d/airsim enable
+  [ "$(uci -q get airsim.main.enabled)" != 1 ] || /etc/init.d/airsim start
+  echo 'Back in no-audio mode: pairing, status and SMS only.' >&2
+ else
+  /etc/init.d/airsim disable
+ fi
+}
+if [ "$mode" = --give-up ]; then give_up; exit 0; fi
+# No-audio mode prepares audio at boot only if an installation waits for it.
+if [ "$mode" = --resume ] && [ -e "$NO_AUDIO" ]; then
+ [ "$(cat "$NO_AUDIO")" = until-audio-is-ready ] || exit 0
+ from_no_audio=1
+fi
+! "$GUARD" blocked || fail 'The last attempt to start call audio did not survive. To try again, run: /usr/lib/airsim/activate'
 # A 5.4 pending reboot must never initialize a different kernel.
 if [ "$is618" = 1 ] && [ "$mode" = --resume ]; then exit 0; fi
 if ! /usr/lib/airsim/audio-preflight; then
- [ ! -d "$STATE" ] || [ -L "$STATE" ] || state failed
+ if [ -n "$from_no_audio" ]; then give_up; else [ ! -d "$STATE" ] || [ -L "$STATE" ] || state failed; fi
  fail 'Preflight failed; audio setup did not run'
 fi
 umask 077
@@ -62,33 +99,29 @@ umask 077
 mkdir -p "$STATE"
 chmod 700 "$STATE"
 boot_id=$(cat /proc/sys/kernel/random/boot_id)
-if ! mkdir "$STATE/lock" 2>/dev/null; then
- # A power loss must not leave an unremovable lock on the next boot.
- [ ! -L "$STATE/lock" ] || fail 'Refusing symlink lock'
- old_boot=$(cat "$STATE/lock/boot" 2>/dev/null || true)
- old_pid=$(cat "$STATE/lock/pid" 2>/dev/null || true)
- { [ -n "$old_boot" ] && [ "$old_boot" != "$boot_id" ]; } || { [ -n "$old_pid" ] && ! kill -0 "$old_pid" 2>/dev/null; } ||
-  fail 'Setup is already running; inspect the previous setup before retrying'
- rm -f "$STATE/lock/boot" "$STATE/lock/pid"
- rmdir "$STATE/lock" && mkdir "$STATE/lock"
-fi
-printf '%s\n' "$$" > "$STATE/lock/pid"
-printf '%s\n' "$boot_id" > "$STATE/lock/boot"
 cleanup() {
  rc=$?
  [ -z "${work:-}" ] || rm -rf "$work"
- if [ "$rc" != 0 ]; then state failed; fi
- rm -f "$STATE/lock/boot" "$STATE/lock/pid"
- rmdir "$STATE/lock"
+ if [ "$rc" != 0 ]; then
+  if [ -n "$from_no_audio" ]; then give_up; else state failed; fi
+ fi
 }
 trap cleanup EXIT
-# Audio is in place, so the owner's no-audio choice ends. The service runs with
-# calls off until it is started again.
+# Audio is ready, so the owner's no-audio choice ends. It is remembered until the
+# router has proved stable, in case this boot does not survive.
 leave_no_audio() {
  [ -e "$NO_AUDIO" ] || return 0
  /etc/init.d/airsim stop >/dev/null 2>&1 || true
- rm -f "$NO_AUDIO"
+ if "$GUARD" pending; then mv -f "$NO_AUDIO" "$NO_AUDIO-return"; else rm -f "$NO_AUDIO"; fi
  echo 'No-audio mode ended.'
+}
+# Until the restart the service keeps running with calls refused. Staging stopped it.
+keep_no_audio() {
+ [ -e "$NO_AUDIO" ] || return 0
+ echo until-audio-is-ready > "$NO_AUDIO"
+ /etc/init.d/airsim enable
+ [ "$(uci -q get airsim.main.enabled)" != 1 ] || /etc/init.d/airsim start
+ echo 'No-audio mode stays on until the restart. The device voice service is off until then.'
 }
 # Our preparation stops the device's voice service; uninstall starts it again.
 note_voice() {
@@ -122,7 +155,7 @@ if [ "$is618" = 1 ]; then
  work=$(mktemp -d /tmp/airsim-audio-setup.XXXXXX)
  ensure_firmware
  state preparing
- /usr/lib/airsim/prepare-618
+ "$GUARD" run /usr/lib/airsim/prepare-618
  state ready
  leave_no_audio
  /etc/init.d/airsim enable
@@ -159,19 +192,27 @@ if [ "$mode" = --install ]; then
   touch "$STATE/staging"
   printf '%s\n' "$boot_id" > "$STATE/staged-boot"
   /etc/init.d/airsim-audio-setup enable
+  /etc/init.d/airsim-boot-guard enable
   note_voice
   "$work/integration/stage-device.sh" --stage "$work"
   sync
   rm -f "$STATE/staging"
   state reboot_required
-  leave_no_audio
+  keep_no_audio
   echo 'Audio installed. Restart into OpenWrt once; setup will resume automatically. Not ready for calls yet.'
   exit 0
  fi
 fi
+# A boot that died took the early reservation out of the boot order. Put it back.
+if [ -d "$EXT" ] && [ ! -L "$RESERVE" ] && [ -x /etc/init.d/airsim-audio-reserve ]; then
+ [ "$mode" = --install ] || fail 'The early memory reservation is switched off'
+ ln -s ../init.d/airsim-audio-reserve "$RESERVE"
+ /etc/init.d/airsim-boot-guard enable
+ [ "$(cat /sys/module/audio_reserve/parameters/missing 2>/dev/null)" = 0 ] || printf '%s\n' "$boot_id" > "$STATE/staged-boot"
+fi
 if [ -f "$STATE/staged-boot" ] && [ "$(cat "$STATE/staged-boot")" = "$boot_id" ]; then
  state reboot_required
- leave_no_audio
+ keep_no_audio
  /etc/init.d/airsim-audio-setup enable
  echo 'Restart into OpenWrt once to activate the matching audio modules.'
  exit 0
@@ -181,7 +222,7 @@ fi
 [ "$(cat /sys/module/audio_reserve/parameters/ranges 2>/dev/null)" = '0xaf700000,0x300000;0xafa00000,0x600000' ] || fail 'Audio memory reservation ranges differ'
 state preparing
 note_voice
-/etc/airsim/prepare.local
+"$GUARD" run /etc/airsim/prepare.local
 state ready
 leave_no_audio
 /etc/init.d/airsim enable
