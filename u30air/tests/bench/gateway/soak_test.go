@@ -25,6 +25,8 @@ import (
 	"airsim.local/mu300/internal/pairing"
 )
 
+const benchNumber = "+12025550123" // reserved for fiction
+
 // benchPhone speaks the iOS client's wire protocol. The protocol tests check
 // that format against the iOS sources; here it only has to be driven for long.
 type benchPhone struct {
@@ -188,7 +190,7 @@ func (p *benchPhone) operation() string {
 }
 
 func (p *benchPhone) dial() (id string) {
-	code, v := p.do("POST", "/api/calls/dial", map[string]string{"number": "15550001111", "operation_id": p.operation(), "sim_account": "0"})
+	code, v := p.do("POST", "/api/calls/dial", map[string]string{"number": benchNumber, "operation_id": p.operation(), "sim_account": "0"})
 	id, _ = v["android_id"].(string)
 	p.check(code == 200 && id != "" && v["operation_proof"] != nil, "dial: HTTP %d %v", code, v)
 	return id
@@ -434,7 +436,7 @@ func (p *benchPhone) scenarios(long bool) []scenario {
 		}},
 		{"Agent restart during a call", func() {
 			operation := p.operation()
-			body := map[string]string{"number": "15550001111", "operation_id": operation}
+			body := map[string]string{"number": benchNumber, "operation_id": operation}
 			_, v := p.do("POST", "/api/calls/dial", body)
 			old, _ := v["android_id"].(string)
 			p.sim("answer", "")
@@ -483,7 +485,7 @@ func (p *benchPhone) scenarios(long bool) []scenario {
 		{"dial accepted by the modem but never listed", func() {
 			p.sim("ghost", "on")
 			operation := p.operation()
-			code, _ := p.do("POST", "/api/calls/dial", map[string]string{"number": "15550001111", "operation_id": operation})
+			code, _ := p.do("POST", "/api/calls/dial", map[string]string{"number": benchNumber, "operation_id": operation})
 			p.sim("ghost", "off")
 			_, v := p.do("GET", "/api/calls/operation?operation_id="+operation, nil)
 			p.check(code == 502 && v["status"] == "unknown", "uncertain dial: HTTP %d, receipt %v", code, v["status"])
@@ -501,11 +503,11 @@ func (p *benchPhone) scenarios(long bool) []scenario {
 				p.check(p.inbox(text) == "", "an acknowledged SMS came back")
 			}
 			before := p.sim("", "").SMS
-			code, v := p.do("POST", "/api/sms/send", map[string]string{"phone": "15550001111", "message": text, "sim_account": "0"})
+			code, v := p.do("POST", "/api/sms/send", map[string]string{"phone": benchNumber, "message": text, "sim_account": "0"})
 			p.check(code == 200 && p.sim("", "").SMS == before+1, "SMS: HTTP %d %v", code, v)
 			p.sim("ring", "")
 			call := p.wait("incoming", 4*time.Second)
-			code, _ = p.do("POST", "/api/sms/send", map[string]string{"phone": "15550001111", "message": text + " again", "sim_account": "0"})
+			code, _ = p.do("POST", "/api/sms/send", map[string]string{"phone": benchNumber, "message": text + " again", "sim_account": "0"})
 			p.check(code != 200 && p.sim("", "").SMS == before+1, "SMS during a call: HTTP %d", code)
 			p.do("POST", "/api/calls/reject", map[string]string{"call_id": call})
 		}},

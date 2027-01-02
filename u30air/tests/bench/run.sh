@@ -25,8 +25,9 @@ done
 # A short path: Unix socket names are limited to about 100 bytes.
 TMP=$(mktemp -d /tmp/airsim-bench.XXXXXX)
 trap 'rm -rf "$TMP"' EXIT
-trap 'exit 1' HUP TERM
-trap : INT # the bench stops first, then the directory goes
+CHILD=
+# The bench stops first, then the directory goes.
+trap '[ -z "$CHILD" ] || { kill -TERM "$CHILD" 2>/dev/null || true; wait "$CHILD" || true; }; exit 1' HUP TERM INT
 
 mkdir "$TMP/agent" "$TMP/overlay" "$TMP/root"
 BENCH_ROOT=$TMP/root
@@ -93,7 +94,14 @@ printf '00-01: FE_ST_VOICE_PCM_P : simulated\n00-02: FE_ST_DUMP : simulated\n' >
 
 PATH=$BENCH_ROOT/usr/bin:$PATH
 export PATH PROTOCOL_DIR PROTOCOL_REPO BENCH_ROOT BENCH_AGENT_TEST BENCH_MODE BENCH_LAN BENCH_CONTROL BENCH_SECONDS
-case "$BENCH_MODE" in
-  interactive) "$TMP/bench.test" -test.run '^TestBench$' -test.timeout 0 ;;
-  auto) "$TMP/bench.test" -test.v -test.run '^TestBenchAuto$' -test.timeout 0 || { STATUS=$?; tail -n 20 "$BENCH_ROOT"/TestBench*.log; exit $STATUS; } ;;
-esac
+STATUS=0
+if [ "$BENCH_MODE" = interactive ]; then
+  "$TMP/bench.test" -test.run '^TestBench$' -test.timeout 0 <&0 &
+else
+  "$TMP/bench.test" -test.v -test.run '^TestBenchAuto$' -test.timeout 0 &
+fi
+CHILD=$!
+wait "$CHILD" || STATUS=$?
+CHILD=
+[ "$STATUS" = 0 ] || [ "$BENCH_MODE" = interactive ] || tail -n 20 "$BENCH_ROOT"/TestBench*.log
+exit "$STATUS"

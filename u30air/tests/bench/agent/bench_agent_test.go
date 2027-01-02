@@ -21,6 +21,10 @@ import (
 	"time"
 )
 
+// Reserved for fiction. These stay in the iPhone's history, where a redial through
+// a real router later must not reach anybody.
+const benchCaller, benchOwn = "+12025550123", "+12025550199"
+
 type benchModem struct {
 	protocolModem
 	root string
@@ -64,6 +68,9 @@ func (m *benchModem) at(command string) (string, error) {
 	m.log = nil
 	m.mu.Unlock()
 	time.Sleep(late)
+	if command == "AT+CNUM" {
+		text = `+CNUM: "","` + benchOwn + `",145` + "\nOK"
+	}
 	return text, err
 }
 
@@ -92,8 +99,8 @@ func (m *benchModem) receive(text string) error {
 	id := fmt.Sprintf("%06d", m.smsFiles)
 	m.fault.Unlock()
 	now := time.Now()
-	body := fmt.Sprintf("id: %s\ndir: mt\nstatus: unread\nfrom: 15550001111\nscts: %s\nreceived: %d\nlength: %d\n\n%s\n",
-		id, now.Format("2006-01-02 15:04:05"), now.Unix(), len(text), text)
+	body := fmt.Sprintf("id: %s\ndir: mt\nstatus: unread\nfrom: %s\nscts: %s\nreceived: %d\nlength: %d\n\n%s\n",
+		id, benchCaller, now.Format("2006-01-02 15:04:05"), now.Unix(), len(text), text)
 	tmp := filepath.Join(m.root, "sms.tmp")
 	if err := os.WriteFile(tmp, []byte(body), 0600); err != nil {
 		return err
@@ -138,7 +145,7 @@ func TestBenchModem(t *testing.T) {
 		value := q.Get("value")
 		switch q.Get("do") {
 		case "ring":
-			m.ring("15550001111")
+			m.ring(benchCaller)
 		case "answer":
 			m.mu.Lock()
 			if m.state == 2 || m.state == 3 {
