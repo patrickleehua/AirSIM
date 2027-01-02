@@ -81,17 +81,19 @@ setup() {
 #!/bin/sh
 case "$1" in -m) echo aarch64 ;; -r) cat /fixture/kernel ;; *) exec /bin/uname "$@" ;; esac
 SH
- printf '#!/bin/sh\ncat /fixture/clcc 2>/dev/null || echo OK\n' > /usr/bin/mu300-at
+ printf '#!/bin/sh\necho "$*" >> /fixture/at.log\ncat /fixture/clcc 2>/dev/null || echo OK\n' > /usr/bin/mu300-at
  printf '#!/bin/sh\necho "AirSIM DSP: reserved 9 MiB at 0xaf700000"\n' > /usr/sbin/dmesg
- printf '#!/bin/sh\necho u30air\n' > /opt/mu300/bin/mu300-device
+ printf '#!/bin/sh\ncat /fixture/model 2>/dev/null || echo u30air\n' > /opt/mu300/bin/mu300-device
  printf '#!/bin/sh\nshift\nexec "$@"\n' > /opt/mu300/busybox-bin/timeout
  # Power loss while the extension is copied: half a copy, then nothing runs on.
  cat > /usr/sbin/cp <<'SH'
 #!/bin/sh
 if [ -e /fixture/crash ] && [ "${3:-}" = /mnt/mu300-disk/extra/airsim-audio ]; then
  rm /fixture/crash; mkdir -p "$3/bin"; /bin/cp "$2/bin/ctlset" "$3/bin/"
- p=$PPID
- for n in 1 2 3; do q=$(awk '/^PPid/ {print $2}' /proc/$p/status); kill -9 $p; p=$q; done
+ # The outermost script first: none may react to the death of the one it called.
+ p=$PPID all=
+ for n in 1 2 3; do all="$p $all"; p=$(awk '/^PPid/ {print $2}' /proc/$p/status); done
+ kill -9 $all
  exit 1
 fi
 if [ -e /fixture/crash-restore ] && [ "${3:-}" = /usr/bin/mu300-voice.airsim-restore ]; then
@@ -130,6 +132,30 @@ SH
  running mu300-voice || fail 'fixture voice service did not start'
  snapshot base
  ok 'baseline recorded'
+}
+# No-audio mode may not run any of these. The wrappers sit first in the search path.
+watch_audio() {
+ for c in modprobe insmod rmmod mu300-audio-dsp amixer aplay arecord; do
+  printf '#!/bin/sh\necho "%s $*" >> /fixture/audio-used\nexit 1\n' $c > /usr/sbin/$c; chmod 755 /usr/sbin/$c
+ done
+ # Power loss between choosing the mode and starting the service.
+ printf '#!/bin/sh\nif [ -e /fixture/crash-mode ] && [ "$1" = set ]; then rm /fixture/crash-mode; kill -9 $PPID; exit 1; fi\nexec /sbin/uci "$@"\n' > /usr/sbin/uci
+ chmod 755 /usr/sbin/uci
+}
+voice_pid() { ubus call service list '{"name":"mu300-voice"}' | jsonfilter -e '@["mu300-voice"].instances.*.pid'; }
+NO_AUDIO=$D/airsim/data/no-audio
+# Everything that must hold while the mode is on. AUDIO_FILES: allowed leftovers of an earlier audio installation.
+no_audio_on() {
+ [ -e $NO_AUDIO ] || fail 'the mode is not stored'
+ running airsim && enabled airsim || fail 'the gateway is not running'
+ wget -q -O - http://127.0.0.1:7581/status | jsonfilter -e '@.no_audio' | grep -qx true || fail 'the service was started for audio'
+ ! enabled airsim-audio-setup || fail 'audio would be prepared at boot'
+ ! enabled u30-power-policy && ! running u30-power-policy || fail 'charging policy enabled'
+ [ "$(charger)" = untouched ] || fail 'charger node written'
+ [ ! -e /fixture/audio-used ] || { cat /fixture/audio-used; fail 'an audio program ran'; }
+ [ ! -e /fixture/module ] && [ ! -e /fixture/asound ] || fail 'audio modules were loaded'
+ [ "$(sort -u /fixture/at.log)" = '-t 3 AT+CLCC' ] || { sort -u /fixture/at.log; fail 'unexpected AT command'; }
+ /usr/libexec/rpcd/airsim call status | jsonfilter -e '@.no_audio' | grep -Eqx 'true|1' || fail 'LuCI does not show the mode'
 }
 charger() { cat /fixture/class/power_supply/bq2560x_charger/device/u30air_3a; }
 user_data() {
@@ -276,5 +302,108 @@ uninstall-618)
  [ "$(charger)" = 0 ] || fail 'active policy not withdrawn'
  after_uninstall base /etc/airsim-power.conf
  ok '6.18 restored; voice service runs again' ;;
+# No-audio mode on a kernel without call audio.
+no-audio-off)
+ watch_audio; rm -f /fixture/at.log; snapshot base
+ pkg add /test/r1.apk > /tmp/out.log && fail 'unsupported kernel accepted'
+ grep -q 'activate --without-audio' /tmp/out.log || { cat /tmp/out.log; fail 'the mode is not offered'; }
+ no_service; [ ! -e $NO_AUDIO ] || fail 'the mode started by itself'
+ for wrong in model clcc; do
+  echo f50 > /fixture/$wrong # Another device; as an AT reply it is no valid answer.
+  /usr/lib/airsim/activate --without-audio > /tmp/out.log 2>&1 && fail "wrong $wrong accepted"
+  grep -q 'nothing was changed' /tmp/out.log || fail 'no reason given'
+  rm /fixture/$wrong
+ done
+ mv /usr/bin/mu300-at /fixture/; /usr/lib/airsim/activate --without-audio && fail 'missing AT service accepted'; mv /fixture/mu300-at /usr/bin/
+ /usr/lib/airsim/activate --nonsense && fail 'unknown option accepted'
+ no_service; [ ! -e $NO_AUDIO ] || fail 'a refused attempt stored the mode'
+ owned base
+ ok 'off by default; wrong device and missing AT service refused' ;;
+no-audio-on)
+ voice=$(voice_pid)
+ touch /fixture/crash-mode; /usr/lib/airsim/activate --without-audio && fail 'the crash was not simulated'
+ [ ! -e /fixture/crash-mode ] && ! running airsim && ! enabled airsim || fail 'unexpected state after the crash'
+ pkg del luci-app-airsim || fail 'uninstall after the crash failed'
+ [ ! -e $NO_AUDIO ] || fail 'the mode survived uninstalling'
+ after_uninstall base
+ pkg add /test/r1.apk > /dev/null && fail 'the removed mode came back'
+ no_service
+ /usr/lib/airsim/activate --without-audio || fail 'activate --without-audio failed'
+ no_audio_on; user_data; owned base
+ /usr/lib/airsim/activate --without-audio && no_audio_on || fail 'repeating it failed'
+ /usr/lib/airsim/activate > /tmp/out.log 2>&1 || { cat /tmp/out.log; fail 'plain activate failed'; }
+ grep -q 'no-audio mode stays on' /tmp/out.log || fail 'plain activate did not explain'
+ no_audio_on; owned base
+ [ -n "$voice" ] && [ "$voice" = "$(voice_pid)" ] || fail 'the voice service was restarted'
+ ok 'running without audio; interruption recovers; only listed files changed' ;;
+no-audio-rebooted) no_audio_on; check_user_data; running mu300-voice || fail 'voice service not running'; ok 'still on after a reboot' ;;
+no-audio-upgrade)
+ snapshot before; voice=$(voice_pid)
+ pkg add /test/r2.apk || fail 'upgrade failed'
+ [ "$(cat /usr/lib/airsim/VERSION)" = 0.1.0-r2 ] || fail 'not upgraded'
+ no_audio_on; check_user_data
+ IFS='
+'; set -f; only_changed before /usr/lib/airsim/VERSION /etc/apk/world /etc/config/airsim.apk-new; unset IFS; set +f
+ uci set airsim.main.enabled=0; uci commit airsim; /etc/init.d/airsim stop
+ pkg add --force-reinstall /test/r2.apk || fail 'reinstall failed'
+ ! running airsim && [ -e $NO_AUDIO ] || fail 'a service switched off in LuCI was started'
+ echo '{}' | /usr/libexec/rpcd/airsim call start | grep -q starting || fail 'LuCI cannot start it'
+ sleep 3; no_audio_on
+ echo f50 > /fixture/model; pkg add --force-reinstall /test/r2.apk > /dev/null && fail 'another device accepted'
+ no_service; rm /fixture/model; /usr/lib/airsim/activate || fail 'activate failed'
+ no_audio_on; check_user_data
+ [ -n "$voice" ] && [ "$voice" = "$(voice_pid)" ] || fail 'the voice service was restarted'
+ ok 'upgrade and reinstall keep the mode and the user data' ;;
+no-audio-uninstall)
+ pkg del luci-app-airsim || fail 'uninstall failed'
+ [ ! -e $NO_AUDIO ] || fail 'the mode survived uninstalling'
+ [ "$(charger)" = untouched ] && [ ! -e /fixture/audio-used ] || fail 'charging or audio touched'
+ after_uninstall base
+ ok 'everything outside the list is byte-identical' ;;
+no-audio-left) after_uninstall base; [ ! -e /fixture/audio-used ] || fail 'an audio program ran'; ok 'still restored after a reboot'; changed base ;;
+
+# A supported kernel without firmware: into the mode, out of it, and back again.
+switch-to-no-audio)
+ mv /lib/firmware/agdsp.bin /fixture/; rm -f /fixture/at.log; snapshot nofw
+ pkg add /test/r1.apk > /tmp/out.log && fail 'missing firmware accepted'
+ grep -q 'activate --without-audio' /tmp/out.log || fail 'the mode is not offered'
+ voice=$(voice_pid); /usr/lib/airsim/activate --without-audio || fail 'activate --without-audio failed'
+ no_audio_on; user_data
+ /usr/lib/airsim/activate > /tmp/out.log 2>&1 || fail 'plain activate failed'
+ grep -q 'is missing and is not part' /tmp/out.log && grep -q 'stays on' /tmp/out.log || { cat /tmp/out.log; fail 'no reason given'; }
+ no_audio_on; owned nofw
+ [ -n "$voice" ] && [ "$voice" = "$(voice_pid)" ] || fail 'the voice service was restarted'
+ # Staging that is cut short is undone, and the mode stays.
+ mv /fixture/agdsp.bin /lib/firmware/
+ touch /fixture/crash; /usr/lib/airsim/activate > /dev/null 2>&1 && fail 'interrupted staging accepted'
+ [ -e $D/.airsim-complete-install/staging ] && [ -e $NO_AUDIO ] || fail 'the crash was not simulated'
+ kernel 7.3.8; rm -f /fixture/at.log
+ /usr/lib/airsim/activate > /tmp/out.log 2>&1 || { cat /tmp/out.log; fail 'activate failed'; }
+ kernel 5.4.254-gb50db5b6224c
+ no_audio_on; running mu300-voice || fail 'voice service not running'; owned base
+ ok 'missing firmware and interrupted staging leave the mode on' ;;
+switch-to-audio)
+ /usr/lib/airsim/activate || fail 'activate failed'
+ [ ! -e $NO_AUDIO ] && [ "$(state)" = reboot_required ] && ! running airsim || fail 'the mode was not left'
+ ok 'audio installed, mode left' ;;
+switch-back)
+ snapshot before
+ echo '+CLCC: 1,0,0,0,0' > /fixture/clcc
+ /usr/lib/airsim/activate --without-audio && fail 'accepted during a call'
+ running airsim && enabled airsim || fail 'a refused attempt stopped the service'
+ rm /fixture/clcc; /usr/lib/airsim/activate --without-audio || fail 'activate --without-audio failed'
+ wget -q -O - http://127.0.0.1:7581/status | jsonfilter -e '@.no_audio' | grep -qx true || fail 'the service still runs with audio'
+ IFS='
+'; set -f; only_changed before "$D/airsim/data(/no-audio)?"; unset IFS; set +f
+ ok 'an installed audio extension is left as it is' ;;
+switched-back)
+ [ ! -e /fixture/asound ] && running airsim || fail 'audio was prepared at boot'
+ /usr/lib/airsim/activate || fail 'activate failed'
+ [ ! -e $NO_AUDIO ] && [ "$(state)" = ready ] && running airsim || fail 'not back with audio'
+ wget -q -O - http://127.0.0.1:7581/status | jsonfilter -e '@.audio_available' | grep -qx true || fail 'the service still refuses calls'
+ /usr/lib/airsim/activate --without-audio || fail 'activate --without-audio failed'
+ pkg del luci-app-airsim || fail 'uninstall failed'
+ after_uninstall base
+ ok 'both directions work, and uninstalling restores the device' ;;
 *) fail "unknown step $1" ;;
 esac

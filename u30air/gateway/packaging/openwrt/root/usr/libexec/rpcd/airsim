@@ -1,6 +1,7 @@
 #!/bin/sh
 # rpcd-exec provides the authenticated LuCI boundary. Arguments never reach a shell command.
 . /usr/share/libubox/jshn.sh
+no_audio() { [ -e /mnt/mu300-disk/extra/airsim/data/no-audio ]; }
 service_status() {
 	services=$(ubus call service list '{"name":"airsim"}' 2>/dev/null)
 	agent=$(printf '%s' "$services" | jsonfilter -e '@.airsim.instances.agent.running' 2>/dev/null)
@@ -10,7 +11,10 @@ service_status() {
 	payload=$(wget -q -T 5 -O - http://127.0.0.1:7581/status 2>/dev/null)
 	if [ -n "$payload" ]; then json_load "$payload"; else json_init; json_add_boolean running 0; fi
 	json_add_boolean service_alive "$alive"
-	if [ -x /usr/lib/airsim/audio-setup ]; then
+	if no_audio; then
+		json_add_boolean no_audio 1
+		json_add_boolean audio_available 0
+	elif [ -x /usr/lib/airsim/audio-setup ]; then
 		setup=$(/usr/lib/airsim/audio-setup --status 2>/dev/null)
 		case "$setup" in ready|reboot_required|downloading_firmware|staging|preparing|failed) ;; *) setup=not_prepared ;; esac
 		json_add_string audio_setup "$setup"
@@ -130,7 +134,7 @@ call)
 		wget -q -T 10 --post-data='{}' -O - http://127.0.0.1:7581/number/refresh || printf '%s\n' '{"error":"无法读取号码，请检查服务状态"}'
 		;;
 	start)
-		if [ -x /usr/lib/airsim/audio-setup ]; then
+		if ! no_audio && [ -x /usr/lib/airsim/audio-setup ]; then
 			setup=$(/usr/lib/airsim/audio-setup --status 2>/dev/null)
 			case "$setup" in
 			 ready) ;;

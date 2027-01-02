@@ -59,6 +59,9 @@ return baseclass.extend({
    nodes.callFeedback.hidden = false;
    set('callFeedbackTitle', title); set('callFeedbackDescription', description);
   }
+  // Owner-selected mode for routers without call audio. The device refuses calls
+  // itself; this page only says so and keeps hangup for incoming calls.
+  function noAudio(s) { return s.no_audio === true || s.no_audio === 1; }
   function syncCalls(s) {
    var state = s.calls || {}, calls = state.calls || [], available = ready(s) && state.available;
    var options = JSON.stringify(calls.map(function(c) { return [c.id, c.number, c.state]; }));
@@ -71,14 +74,14 @@ return baseclass.extend({
    }
    var target = calls.find(function(c) { return c.id === nodes.callSelect.value; });
    nodes.callSelect.disabled = !!pending || !available || !calls.length;
-   nodes.dialNumber.disabled = !!pending || !available || !!calls.length;
-   buttons.dial.disabled = !!pending || !available || !!calls.length || !nodes.dialNumber.value.trim();
-   buttons.answer.disabled = !!pending || !available || !target || ['incoming', 'waiting'].indexOf(target.state) < 0;
+   nodes.dialNumber.disabled = noAudio(s) || !!pending || !available || !!calls.length;
+   buttons.dial.disabled = noAudio(s) || !!pending || !available || !!calls.length || !nodes.dialNumber.value.trim();
+   buttons.answer.disabled = noAudio(s) || !!pending || !available || !target || ['incoming', 'waiting'].indexOf(target.state) < 0;
    buttons.hangup.disabled = !!pending || !available || !target;
    buttons.dial.textContent = pending === 'dial' ? '正在拨号…' : '拨号';
    buttons.answer.textContent = pending === 'answer' ? '正在接听…' : '接听';
    buttons.hangup.textContent = pending === 'hangup' ? '正在挂断…' : '挂断';
-   set('callStatus', !available ? state.error || '等待电话服务就绪' : calls.length ? calls.length + ' 路通话 · ' + calls.map(function(c) { return callLabel(c.state); }).join(' / ') : '当前空闲，可以拨号');
+   set('callStatus', !available ? state.error || '等待电话服务就绪' : calls.length ? calls.length + ' 路通话 · ' + calls.map(function(c) { return callLabel(c.state); }).join(' / ') : noAudio(s) ? '无声音模式：不能拨打或接听电话' : '当前空闲，可以拨号');
    set('call', !available ? '状态待确认' : calls.length ? calls.map(function(c) { return callLabel(c.state); }).join(' / ') : '待机');
   }
   function message(kind, title, description) {
@@ -103,7 +106,8 @@ return baseclass.extend({
    var paired = remaining > 0 ? s.pairing : null;
    if (s.version) previousVersion = s.version;
    set('version', previousVersion ? 'v' + previousVersion : 'MU300 · OpenWrt');
-   set('live', setupBlocked ? s.audio_setup === 'reboot_required' ? '需重启完成安装' : '音频准备未完成' : pending === 'start' ? '正在启动' : pending === 'stop' ? '正在关闭' : online ? '服务运行中' : s.service_alive ? '服务连接中' : '服务已关闭');
+   nodes.noAudio.hidden = !noAudio(s);
+   set('live', setupBlocked ? s.audio_setup === 'reboot_required' ? '需重启完成安装' : '音频准备未完成' : pending === 'start' ? '正在启动' : pending === 'stop' ? '正在关闭' : online ? noAudio(s) ? '运行中 · 无声音模式' : '服务运行中' : s.service_alive ? '服务连接中' : '服务已关闭');
    nodes.live.className = 'as-pill ' + (online ? 'as-pill-green' : 'as-pill-neutral');
    set('number', sim.phone_number || (online ? '等待号码' : '—'));
    set('numberHint', !online ? '启动服务后，自动读取 SIM 本机号码。' : sim.phone_number ? 'SIM 自动读取 · ' + (sim.phone_number_updated_at ? new Date(sim.phone_number_updated_at).toLocaleTimeString() + ' 更新' : '实时同步') : sim.phone_number_status === 'not_provided' ? 'SIM 未存储本机号码。可点击右侧重新读取。' : '正在读取，约每 30 秒自动刷新。');
@@ -113,7 +117,7 @@ return baseclass.extend({
    var signalLabel = ({csq_rssi:'RSSI',vendor_rsrp:'RSRP'})[sim.signal_source] || '';
    set('signal', sim.signal_dbm != null ? sim.signal_dbm + ' dBm' + (signalLabel ? ' · ' + signalLabel : '') : '基带暂未提供');
    set('call', s.call_active ? '通话进行中' : online ? '待机' : '—');
-   set('audio', setupBlocked ? s.audio_setup === 'reboot_required' ? '需重启完成准备' : '尚未准备完成' : s.audio_available ? '已识别' : '等待检测');
+   set('audio', noAudio(s) ? '无声音模式，通话已关闭' : setupBlocked ? s.audio_setup === 'reboot_required' ? '需重启完成准备' : '尚未准备完成' : s.audio_available ? '已识别' : '等待检测');
    set('address', s.lan_ip || '—');
    set('relay', s.mode === 'local' ? '仅局域网' : relay.last_error ? '连接暂时异常' : relay.command_connected ? '云端已连接' : relay.configured ? '已配置' : '尚未配置');
    buttons.heartbeat.disabled = heartbeatPending || !!pending || !s.running || !s.agent || !s.agent.reachable || s.mode !== 'cloud' || relay.cloud_enabled !== true || !!relay.management_blocked;
@@ -227,12 +231,15 @@ return baseclass.extend({
   nodes.callSelect = E('select', { id: 'as-call-select', 'class': 'as-call-select', change: function() { syncCalls(current); } }, [E('option', { value: '' }, '当前没有通话')]);
   buttons.heartbeat = E('button', {type:'button', 'class':'as-button as-secondary', click:heartbeat}, '立即发送心跳');
   nodes.heartbeatResult = E('p', {'class':'as-caption', role:'status', 'aria-live':'polite'}, '由 U30 上报云端状态，供 AirSIM 自检读取；需已启用云端并完成配对。');
+  nodes.noAudio = E('div', { 'class': 'as-feedback as-feedback-info', 'role': 'note', 'hidden': true }, [
+   E('strong', {}, '无声音模式：通话已关闭'), E('p', {}, '配对、设备状态和短信可用，不能拨打或接听电话。设备支持通话声音后，由 root 运行 /usr/lib/airsim/activate 退出。')]);
   root = E('div', { 'class': 'as-root' }, [
    E('link', { 'rel': 'stylesheet', 'href': L.resource('view/airsim/overview.css') }),
    E('header', { 'class': 'as-header' }, [E('div', {}, [E('div', { 'class': 'as-eyebrow' }, 'AirSIM · 电话网关'), E('h2', {}, '这台 U30，先在这一页看清楚。'), E('p', {}, '运行状态、启动电话网关与配对客户端。联网、短信、维护、蓝牙和音频各自一页。')]), text('version', 'span', 'as-version')]),
    E('div', { 'class': 'as-layout' }, [
     E('section', { 'class': 'as-card as-status', 'aria-label': '设备状态' }, [
      E('div', { 'class': 'as-card-heading' }, [E('h3', {}, '设备状态'), text('live', 'span', 'as-pill')]),
+     nodes.noAudio,
      E('div', { 'class': 'as-number-block' }, [E('span', { 'class': 'as-label' }, 'SIM 本机号码'), text('number', 'div', 'as-number'), text('numberHint', 'p', 'as-caption')]),
      E('dl', { 'class': 'as-status-list' }, [row('SIM 卡', 'sim'), row('移动网络', 'network'), row('运营商', 'operator'), row('信号强度', 'signal'), row('当前通话', 'call'), row('音频设备', 'audio'), row('设备地址', 'address'), row('云端 Relay', 'relay')]),
      E('div', {'class':'as-buttons'}, [buttons.heartbeat]), nodes.heartbeatResult,

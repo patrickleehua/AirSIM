@@ -8,7 +8,7 @@ NODE_IMAGE=${NODE_IMAGE:-node:22-alpine}
 OPENWRT_IMAGE=${OPENWRT_IMAGE:-openwrt/rootfs:aarch64_generic-25.12.6}
 WORK=$(mktemp -d "${1:-${TMPDIR:-/tmp}}/lifecycle.XXXXXX")
 NAME=airsim-lifecycle-$$
-LIST='cycle failed changed crash mainline'
+LIST='cycle failed changed crash mainline noaudio switch'
 trap 'for n in $LIST; do docker rm -f "$NAME-$n" >/dev/null 2>&1 || true; done; rm -rf "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
 docker run --rm --network none -v "$HERE:/src:ro" -v "$WORK:/out" "$NODE_IMAGE" sh /src/scripts/lifecycle/build.sh
@@ -35,6 +35,8 @@ run failed 7.2.8 failed-install
 run changed $K54 install reboot installed uninstall-changed
 run crash $K54 crash reboot crashed
 run mainline 6.18.67 install-618 reboot uninstall-618
+run noaudio 7.3.8 no-audio-off no-audio-on reboot no-audio-rebooted no-audio-upgrade no-audio-uninstall reboot no-audio-left
+run switch $K54 switch-to-no-audio reboot no-audio-rebooted switch-to-audio reboot installed switch-back reboot switched-back
 wait
 status=0
 for name in $LIST; do

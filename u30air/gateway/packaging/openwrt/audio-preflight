@@ -2,10 +2,24 @@
 # Complete-install profile guard. This script does not write files or touch DSP.
 set -eu
 export PATH="/usr/lib/airsim/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin:/opt/mu300/busybox-bin"
+# Two groups of checks. Device, disk, AT service, calls and SMS are always required.
+# Kernel, configuration, DSP memory and sound modules only matter for call audio.
+# Without an argument both apply. The package scripts pass version numbers instead;
+# they keep the owner's earlier choice of no-audio mode.
+audio=1
+case "${1:-}" in
+ '') ;;
+ --without-audio) audio=0 ;;
+ *) [ ! -e /mnt/mu300-disk/extra/airsim/data/no-audio ] || audio=0 ;;
+esac
 fail() { echo "AirSIM complete installation: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail 'Root required'
 [ -f /etc/openwrt_release ] || fail 'OpenWrt required'
 [ "$(uname -m)" = aarch64 ] || fail 'aarch64 required'
+if [ "$audio" = 0 ]; then
+ # With an unknown kernel the model is the only proof of the right device.
+ [ "$(/opt/mu300/bin/mu300-device)" = u30air ] || fail 'No-audio mode requires U30 Air'
+else
 case "$(uname -r)" in
  5.4.254-gb50db5b6224c) expected=1057cb97e0d2d7f26816e8bf7841faac1153833a01d4893cdc196b75ae6356b3 ;;
  6.18.67)
@@ -33,6 +47,7 @@ case "$(uname -r)" in
 esac
 config=$(gzip -dc /proc/config.gz | grep -E '^(CONFIG_|# CONFIG_)' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
 [ "$config" = "$expected" ] || fail 'Audio bundle does not match kernel configuration'
+fi
 grep -q ' /mnt/mu300-disk ' /proc/mounts || fail 'Persistent MU300 disk is not mounted'
 [ -r /opt/mu300/lib/run-dir.sh ] || fail 'MU300 runtime library missing'
 for tool in mu300-at sha256sum tar timeout wget jsonfilter ubus cmp; do command -v "$tool" >/dev/null || fail "Missing $tool"; done
@@ -43,11 +58,12 @@ printf '%s\n' "$calls" | tr -d '\r' | awk '
  /ERROR/ { bad=1 }
  END { exit !(ok && !busy && !bad) }' || fail 'Finish all calls; unknown call state also blocks installation'
 unset calls
-! pidof pcmhost aplay arecord mu300-hfp >/dev/null || fail 'Audio streams are active'
+[ "$audio" = 0 ] || ! pidof pcmhost aplay arecord mu300-hfp >/dev/null || fail 'Audio streams are active'
 if ubus list mu300dash 2>/dev/null | grep -q '^mu300dash$'; then
  job=$(ubus call mu300dash sms_job) || fail 'SMS task state unavailable'
  running=$(printf '%s' "$job" | jsonfilter -e '@.running' || true)
  [ "$running" != 1 ] || fail 'SMS task is active'
  printf '%s' "$job" | jsonfilter -e '@.none' -e '@.done' | grep -q '^1$' || fail 'SMS task state unknown'
 fi
-echo 'Matched audio kernel/configuration; call, media and SMS preflight passed.'
+if [ "$audio" = 0 ]; then echo 'No-audio mode: device, AT service, call and SMS preflight passed. Call audio was not checked.'
+else echo 'Matched audio kernel/configuration; call, media and SMS preflight passed.'; fi
