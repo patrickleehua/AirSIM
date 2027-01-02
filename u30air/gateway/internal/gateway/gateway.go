@@ -29,6 +29,7 @@ type Gateway struct {
 	lastUsed        map[string]int64
 	seen            map[string]int64
 	pcm             bool
+	callsOff        bool
 	watchBackend    WatchBackend
 	watchLeases     map[string]*watchLease
 	earlyBackend    EarlyMediaBackend
@@ -211,6 +212,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer clear(key)
 	g.event("control_authenticated")
+	if g.callsOff && needsCallAudio(r.URL.Path) {
+		g.event("call_refused_no_audio")
+		refuseCall(w)
+		return
+	}
 	if r.URL.Path == "/api/calls/early-media" {
 		g.earlyMediaControl(w, r, key, nonce)
 		return
@@ -222,6 +228,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		capable, number, battery, slots := g.agentIdentity(r.Context())
 		health := map[string]any{"ok": true, "version": 1, "transport": "vowlan", "agent_id": g.id, "identity_proof": Sign(key, "AIRSIM-HEALTH1\n"+nonce+"\n"+g.id), "canonical_call_ids": capable, "phone_number": number, "agent_kind": "mu300", "device_name": "AirSIM MU300", "manufacturer": "ZTE", "model": "MU300"}
+		if g.callsOff {
+			health["call_audio"] = false
+		}
 		if g.watchBackend != nil {
 			health["watch_direct_version"] = 2
 		}
@@ -360,6 +369,10 @@ func (g *Gateway) ServePCM(ctx context.Context, c net.Conn) {
 	defer g.pcmSessions.Done()
 	g.event("pcm_connection")
 	defer c.Close()
+	if g.callsOff {
+		g.event("pcm_refused_no_audio")
+		return
+	}
 	c.SetDeadline(time.Now().Add(5 * time.Second))
 	reader := bufio.NewReaderSize(c, 4096)
 	line, err := reader.ReadSlice('\n')

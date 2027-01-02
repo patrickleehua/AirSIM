@@ -185,9 +185,12 @@ func writeSettingsFile(data string, s managementSettings) error {
 	return nil
 }
 
-func runManagedAgent(ctx context.Context, s managementSettings) error {
+func runManagedAgent(ctx context.Context, s managementSettings, noAudio bool) error {
 	cmd := exec.Command("/usr/lib/airsim/airsim-agent")
 	cmd.Env = append(os.Environ(), "AIRSIM_MU300_MODE="+s.Mode, "AIRSIM_MU300_RELAY="+s.RelayURL)
+	if noAudio {
+		cmd.Env = append(cmd.Env, noAudioAgentEnv)
+	}
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if e := cmd.Start(); e != nil {
 		return e
@@ -233,7 +236,7 @@ func diagnosticReport(s map[string]any, settings managementSettings) map[string]
 	return map[string]any{
 		"schema": 1, "product": "AirSIM for MU300", "version": version, "generated_at": time.Now().UTC().Format(time.RFC3339),
 		"mode": settings.Mode, "status_available": s != nil, "agent_reachable": flagValue(a["reachable"]),
-		"sim_inserted": flagValue(sim["sim_inserted"]), "audio_available": flagValue(s["audio_available"]), "audio_active": flagValue(audio["active"]),
+		"sim_inserted": flagValue(sim["sim_inserted"]), "no_audio_mode": flagValue(s["no_audio"]), "audio_available": flagValue(s["audio_available"]), "audio_active": flagValue(audio["active"]),
 		"call_status_available": flagValue(calls["available"]), "call_active_or_unknown": s == nil || flagValue(s["call_active"]),
 		"relay_configured": flagValue(relay["configured"]), "cloud_enabled": flagValue(relay["cloud_enabled"]),
 		"relay_command_connected": flagValue(relay["command_connected"]), "relay_error_present": relay["last_error"] != nil && relay["last_error"] != "",
@@ -405,7 +408,7 @@ func startManagedAgent(data string) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
-	return runManagedAgent(ctx, s)
+	return runManagedAgent(ctx, s, noAudioMode(data))
 }
 
 func portText(port int) string { return fmt.Sprint(port) }

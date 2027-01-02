@@ -99,7 +99,12 @@ func (a *deviceAdmin) selfcheck() map[string]any {
 		checks = append(checks, map[string]any{"name": name, "passed": ok, "detail": detail, "repairable": repair})
 	}
 	k := inspectKernel(a.root)
-	add("内核与构建配置", k.ProfileStatus == "profile_match" || k.ProfileStatus == "dsp_candidate", k.Kernel+" / "+k.ProfileStatus, false)
+	noAudio := noAudioMode(a.path(a.data))
+	if noAudio {
+		add("通话声音", false, noAudioDetail, false)
+	} else {
+		add("内核与构建配置", k.ProfileStatus == "profile_match" || k.ProfileStatus == "dsp_candidate", k.Kernel+" / "+k.ProfileStatus, false)
+	}
 	for _, p := range []string{"/usr/lib/airsim/airsim-agent", "/usr/lib/airsim/airsim-mu300d", "/usr/libexec/rpcd/airsim", "/etc/init.d/airsim", "/usr/lib/airsim/prepare"} {
 		s, e := os.Stat(a.path(p))
 		add(p, e == nil && s.Mode().IsRegular() && s.Mode()&0111 != 0, "须由签名软件包提供；不从其他固件复制覆盖", false)
@@ -108,11 +113,9 @@ func (a *deviceAdmin) selfcheck() map[string]any {
 	add("硬件绑定备份", e == nil, "需要本机 eMMC CID 与设备树序列号", false)
 	_, e = a.smsPool()
 	add("原生短信目录", e == nil, "支持 sms-pool/msg 和 sms/msg；不创建跨系统符号链接", false)
-	fw, e := limitedFile(a.path("/lib/firmware/agdsp.bin"), 32<<20)
-	add("DSP 固件", e == nil && len(fw) > 0, "仅检查已有文件；保留设备固件，不自动下载或重置 DSP", false)
-	add("音频内存预留", k.ReservationMissing == "0", "必须在匹配驱动加载后为 0；修复需要单独安装及重启验收", false)
-	cards := a.text("/proc/asound/cards")
-	add("ALSA 声卡", cards != "" && !strings.Contains(cards, "no soundcards"), "枚举成功不代表双向通话通过", false)
+	if !noAudio {
+		a.audioChecks(k, add)
+	}
 	for name := range backupNames {
 		p := a.path(filepath.Join(a.data, name))
 		s, err := os.Lstat(p)
@@ -124,6 +127,13 @@ func (a *deviceAdmin) selfcheck() map[string]any {
 		add("私有配置权限："+name, safe, "仅修复本项目已存在的普通配置文件为 0600", regular && !safe)
 	}
 	return map[string]any{"checks": checks, "note": "自检不拨号、不录音、不加载驱动；未通过项不能用版本号或伪造 KERNEL 元数据消除。"}
+}
+func (a *deviceAdmin) audioChecks(k kernelInventory, add func(string, bool, string, bool)) {
+	fw, e := limitedFile(a.path("/lib/firmware/agdsp.bin"), 32<<20)
+	add("DSP 固件", e == nil && len(fw) > 0, "仅检查已有文件；保留设备固件，不自动下载或重置 DSP", false)
+	add("音频内存预留", k.ReservationMissing == "0", "必须在匹配驱动加载后为 0；修复需要单独安装及重启验收", false)
+	cards := a.text("/proc/asound/cards")
+	add("ALSA 声卡", cards != "" && !strings.Contains(cards, "no soundcards"), "枚举成功不代表双向通话通过", false)
 }
 func (a *deviceAdmin) selfcheckFix() (map[string]any, error) {
 	fixed := []string{}

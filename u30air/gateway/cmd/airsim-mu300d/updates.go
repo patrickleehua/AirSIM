@@ -217,7 +217,7 @@ func validateUpdateIdle(clcc string, sms map[string]any) error {
 	}
 	return nil
 }
-func updatePreflight(ctx context.Context) error {
+func updatePreflight(ctx context.Context, data string) error {
 	if err := nativeSMSUpdateIdle(ctx, runUpdateCommand); err != nil {
 		return err
 	}
@@ -253,7 +253,13 @@ func updatePreflight(ctx context.Context) error {
 	if e = validateUpdateIdle(clcc, sms); e != nil {
 		return e
 	}
-	return validateUpdatePlatform(ctx, runUpdateCommand, func(name string) (string, error) { return exec.LookPath(audio.SceneTool(name)) })
+	noAudio := noAudioMode(data)
+	return validateUpdatePlatform(ctx, runUpdateCommand, func(name string) (string, error) {
+		if noAudio && (name == "mu300-voice" || name == "mu300-audio-dsp") {
+			return name, nil // Call audio tools are not needed without calls.
+		}
+		return exec.LookPath(audio.SceneTool(name))
+	})
 }
 
 func nativeSMSUpdateIdle(ctx context.Context, run func(context.Context, string, ...string) ([]byte, error)) error {
@@ -512,7 +518,7 @@ func beginUpdate(data, tag string) (map[string]any, error) {
 	defer lock.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	if e = updatePreflight(ctx); e != nil {
+	if e = updatePreflight(ctx, data); e != nil {
 		return nil, e
 	}
 	// Copy the running updater so apk can replace its original executable safely.
@@ -650,7 +656,7 @@ func installUpdate(data, tag string) error {
 			return e
 		}
 		defer guard.Close()
-		return applyUpdatePackage(ctx, runUpdateCommand, func() error { return updatePreflight(ctx) }, set, keys, pkg, tag)
+		return applyUpdatePackage(ctx, runUpdateCommand, func() error { return updatePreflight(ctx, data) }, set, keys, pkg, tag)
 	}()
 	if e != nil {
 		set("failed", e.Error())
