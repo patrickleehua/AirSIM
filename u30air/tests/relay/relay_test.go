@@ -237,8 +237,12 @@ func TestRelaySim(t *testing.T) {
 
 	step("calls that are over or expired", func(t *testing.T) {
 		from := s.pushCount()
-		if code, _ := s.post("/v2/events/call", simIncoming(time.Now().Add(-time.Minute))); code != 400 || s.pushCount() != from {
-			t.Errorf("expired call event: HTTP %d, %d pushes", code, s.pushCount()-from)
+		// The end of the previous call may still be announced, so look for this one.
+		expired := simIncoming(time.Now().Add(-time.Minute))
+		id := expired["call_uuid"]
+		code, _ := s.post("/v2/events/call", expired)
+		if p := s.push(from, func(p simPush) bool { return p.payload["call_uuid"] == id }); code != 400 || p != nil {
+			t.Errorf("expired call event: HTTP %d, push %v", code, p)
 		}
 		// The caller gives up before the phone answers.
 		call := s.ring(voip, "https://api.sandbox.push.apple.com")

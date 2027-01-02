@@ -38,6 +38,7 @@ take() {
   take AudioSessionController.swift 'struct NetworkPCMStatistics:'
 } >"$OUT/Extracted.swift"
 cd "$APP"
+PRIVATE_RELAY=; [ ! -f PrivateRelay.swift ] || PRIVATE_RELAY=PrivateRelay.swift # since v0.9.13
 xcrun swiftc -module-cache-path "$OUT/cache" -suppress-warnings -o "$OUT/ios-client" \
   APIModels.swift AirSIMAPI.swift AgentVerboseTrace.swift CallLifecycleStore.swift \
   ConnectionModePreference.swift DeviceCallRegistry.swift E2EKeyStore.swift E2EPairing.swift \
@@ -45,4 +46,4 @@ xcrun swiftc -module-cache-path "$OUT/cache" -suppress-warnings -o "$OUT/ios-cli
   NetworkRoutePreferences.swift RelayEgressGate.swift SMSConversationPresentation.swift SamsungPairingClient.swift \
   SamsungPairingCrypto.swift VoWLANAuth.swift VoWLANController.swift WiredHTTPTransport.swift \
   "$SHARED/AirSIMWidgetSnapshot.swift" "$SHARED/CallerNumber.swift" "$SHARED/WatchCallPayload.swift" \
-  "$OUT/Extracted.swift" "$HERE/Stubs.swift" "$HERE/main.swift"
+  "$OUT/Extracted.swift" $PRIVATE_RELAY "$HERE/Stubs.swift" "$HERE/main.swift"
