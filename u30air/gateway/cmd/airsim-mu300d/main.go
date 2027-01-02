@@ -481,7 +481,7 @@ func (d *daemon) startPair(w http.ResponseWriter, r *http.Request) {
 	d.adMu.Lock()
 	var ad *zeroconf.Server
 	if i, err := net.InterfaceByName(d.ifname); err == nil {
-		ad, _ = zeroconf.RegisterProxy("AirSIM-MU300-"+s.ID[:8], "_airsim-pair._tcp", "local.", d.settings.PairPort, "airsim-"+s.ID[:8], []string{d.lan}, []string{"v=1", "session=" + s.ID, "key=" + s.Public, fmt.Sprintf("expires=%d", s.Expires)}, []net.Interface{*i})
+		ad, _ = zeroconf.RegisterProxy("AirSIM-MU300-"+s.ID[:8], "_airsim-pair._tcp", "local.", d.settings.PairPort, "airsim-"+s.ID[:8], []string{d.lan}, []string{"v=1", "session=" + s.ID, "key=" + s.Public, fmt.Sprintf("expires=%d", s.Expires), "e2e=1"}, []net.Interface{*i})
 		if ad != nil {
 			ad.TTL(30)
 		}
@@ -567,11 +567,8 @@ func (d *daemon) claim(w http.ResponseWriter, r *http.Request) {
 		write(w, 400, map[string]string{"error": "invalid_registration"})
 		return
 	}
-	// MU300 does not advertise E2E SMS or persist an SMS encryption key.
-	// Never forward one to the strict Agent/Relay schema or acknowledge a key
-	// that was not saved (including local-only claims).
-	if _, present := reg["e2e_key"]; present {
-		write(w, 400, map[string]string{"error": "e2e_sms_unsupported"})
+	if value, present := reg["e2e_key"]; present && !gateway.ValidSMSKey(value) {
+		write(w, 400, map[string]string{"error": "invalid_sms_key"})
 		return
 	}
 	localSecret, _ := reg["vowlan_secret"].(string)
@@ -593,7 +590,12 @@ func (d *daemon) claim(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		result = nil
+		// The SMS key goes to the Agent in the same write as the registration, so a
+		// key that was not saved is never confirmed.
 		gateway.PrepareRegistration(reg, d.deviceID)
+		owner, _ := base64.RawURLEncoding.DecodeString(localSecret) // CheckAdd validated 32 bytes.
+		reg["pairing_owner"] = gateway.PairingOwner(owner)
+		clear(owner)
 		body, _ := json.Marshal(reg)
 		defer clear(body)
 		req, _ := http.NewRequestWithContext(r.Context(), "POST", "http://127.0.0.1:8575/api/push/register", bytes.NewReader(body))

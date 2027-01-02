@@ -175,7 +175,7 @@ func allowed(method, path string) bool {
 	}
 	if method == "POST" {
 		switch path {
-		case "/api/push/register", "/api/calls/resolve", "/api/calls/history/ack", "/api/sms/send", "/api/sms/ack", "/api/sms/refresh", "/api/calls/dial", "/api/calls/answer", "/api/calls/reject", "/api/calls/hangup", "/api/calls/dtmf", "/api/calls/audio/mute", "/api/calls/audio/host/warmup", "/api/calls/audio/host/register":
+		case "/api/push/register", "/api/push/private", "/api/push/mode", "/api/calls/resolve", "/api/calls/history/ack", "/api/sms/send", "/api/sms/ack", "/api/sms/refresh", "/api/calls/dial", "/api/calls/answer", "/api/calls/reject", "/api/calls/hangup", "/api/calls/dtmf", "/api/calls/audio/mute", "/api/calls/audio/host/warmup", "/api/calls/audio/host/register":
 			return true
 		}
 	}
@@ -243,6 +243,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(health)
 		return
 	}
+	if r.URL.Path == "/api/push/private" {
+		g.servePrivateRelay(w, r, body, key)
+		return
+	}
 	if r.URL.Path == "/api/push/register" {
 		if body, err = pushRefreshBody(body, g.id); err != nil {
 			http.Error(w, "invalid push registration", 400)
@@ -258,8 +262,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
 	// Derive the trusted owner from the verified pairing key. Never copy a
 	// caller-provided internal identity header into the loopback request.
-	ownerDigest := sha256.Sum256(key)
-	req.Header.Set("X-AirSIM-Internal-Call-Owner", fmt.Sprintf("wlan:%x", ownerDigest))
+	req.Header.Set("X-AirSIM-Internal-Call-Owner", PairingOwner(key))
 	resp, err := g.client.Do(req)
 	if err != nil {
 		http.Error(w, "agent unavailable", 502)

@@ -108,20 +108,40 @@ func TestPairingRegistrationProofIndependentOfRoute(t *testing.T) {
 	}
 }
 
-func TestPairingRejectsUnimplementedSMSKeyBeforeForwarding(t *testing.T) {
+func TestPairingSMSKey(t *testing.T) {
+	valid := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
 	for _, local := range []bool{false, true} {
-		for _, value := range []any{nil, "", strings.Repeat("k", 43), 123} {
+		for _, value := range []any{valid, nil, "", strings.Repeat("l", 43), valid + "=", 123} {
 			t.Run(fmt.Sprintf("%t/%T/%v", local, value, value), func(t *testing.T) {
-				d := pairingFixture(t, func(*http.Request) (*http.Response, error) { t.Fatal("SMS key forwarded to Agent"); return nil, nil })
+				var forwarded map[string]any
+				d := pairingFixture(t, func(r *http.Request) (*http.Response, error) {
+					json.NewDecoder(r.Body).Decode(&forwarded)
+					return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"configured":true}`))}, nil
+				})
 				s, _ := pairing.New(time.Now())
 				d.session = s
 				reg := pairingRegistrationFixture(8)
-				reg["local_mode"] = local
-				reg["e2e_key"] = value
+				reg["local_mode"], reg["e2e_key"], reg["pairing_owner"] = local, value, "chosen by the phone"
 				w := httptest.NewRecorder()
 				d.claim(w, httptest.NewRequest("POST", "/pair/v1/claim", bytes.NewReader(encryptedPairingClaim(t, s, s.Code, reg))))
-				if w.Code != 400 || !strings.Contains(w.Body.String(), "e2e_sms_unsupported") || strings.Contains(w.Body.String(), "registration_proof") || len(d.gateway.Clients()) != 0 || d.paired {
-					t.Fatal("unsaved encryption key acknowledged")
+				if value != any(valid) {
+					if w.Code != 400 || !strings.Contains(w.Body.String(), "invalid_sms_key") || forwarded != nil || len(d.gateway.Clients()) != 0 || d.paired {
+						t.Fatalf("malformed key accepted: %d", w.Code)
+					}
+					return
+				}
+				if w.Code != 200 || strings.Contains(w.Body.String(), valid) {
+					t.Fatalf("pairing with a key: %d", w.Code)
+				}
+				if local { // nothing is uploaded, so nothing needs the key
+					if forwarded != nil {
+						t.Fatal("local pairing reached the Agent")
+					}
+					return
+				}
+				key, _ := base64.RawURLEncoding.DecodeString(reg["vowlan_secret"].(string))
+				if forwarded["e2e_key"] != valid || forwarded["pairing_owner"] != gateway.PairingOwner(key) {
+					t.Fatal("key or owner not handed to the Agent")
 				}
 			})
 		}
@@ -152,12 +172,12 @@ func TestPairingCloudStorageFailureHasNoRegistrationProof(t *testing.T) {
 	}
 }
 
-func TestMU300PairInfoDoesNotAdvertiseSMSKeyStorage(t *testing.T) {
+func TestMU300PairInfoAdvertisesSMSKeyStorage(t *testing.T) {
 	s, _ := pairing.New(time.Now())
 	d := &daemon{session: s}
 	w := httptest.NewRecorder()
 	d.pairInfo(w, httptest.NewRequest("GET", "/pair/v1/info", nil))
-	if w.Code != 200 || strings.Contains(w.Body.String(), "e2e_sms") {
-		t.Fatal("unsupported SMS E2E capability advertised")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"capabilities":{"e2e_sms":1}`) {
+		t.Fatal("SMS encryption not advertised")
 	}
 }

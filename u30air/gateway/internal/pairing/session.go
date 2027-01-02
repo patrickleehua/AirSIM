@@ -97,5 +97,5 @@ func (s *Session) Open(c Claim, now time.Time) ([]byte, error) {
 	return plaintext, nil
 }
 func (s *Session) Info() map[string]any {
-	return map[string]any{"product": "airsim-pair", "version": 1, "session_id": s.ID, "server_public_key": s.Public, "expires_at": s.Expires, "server_time": time.Now().UnixMilli()}
+	return map[string]any{"product": "airsim-pair", "version": 1, "session_id": s.ID, "server_public_key": s.Public, "expires_at": s.Expires, "server_time": time.Now().UnixMilli(), "capabilities": map[string]int{"e2e_sms": 1}}
 }

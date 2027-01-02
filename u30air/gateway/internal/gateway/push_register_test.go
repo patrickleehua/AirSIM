@@ -95,7 +95,7 @@ func TestPushRegisterIsAuthenticatedCleanedAndMarked(t *testing.T) {
 	if w = send("POST", good, good, nil); w.Code != 409 || !strings.Contains(w.Body.String(), "fixture") {
 		t.Errorf("refusal by the Agent was hidden: HTTP %d %s", w.Code, w.Body)
 	}
-	if allowed("POST", "/api/push/mode") || allowed("POST", "/api/push/heartbeat") {
+	if allowed("GET", "/api/push/mode") || allowed("GET", "/api/push/private") || allowed("POST", "/api/push/heartbeat") {
 		t.Error("another push route is open")
 	}
 }
